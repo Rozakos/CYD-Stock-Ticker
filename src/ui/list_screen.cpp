@@ -145,7 +145,7 @@ void spark_fill_cb(lv_event_t* e) {
 // click handler cannot pass the row's own pointer through lv_async_call: a
 // rebuild_rows between the tap and the async dispatch frees it (on_row_delete
 // runs on obj destruction), and the async would then read freed memory.
-char g_pending_open_sym[12] = {0};
+char g_pending_open_sym[13] = {0};
 
 void open_detail_async(void*) {
   if (!g_pending_open_sym[0]) return;

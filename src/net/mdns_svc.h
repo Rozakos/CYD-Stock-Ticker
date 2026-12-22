@@ -8,7 +8,7 @@ namespace mdns_svc {
 //   - hostname  <deviceId>.local (e.g. cyd-ticker-ab12.local)
 //   - _http._tcp    port 80 (generic browsers)
 //   - _rozakos._tcp port 80 with TXT id/type/fw/mac/path — the service the
-//     Rozakos Home app discovers. See docs/device-discovery-protocol.md.
+//     Rozakos Home app discovers. See /api/device-info in web_admin.cpp.
 void begin();
 
 }  // namespace mdns_svc
