@@ -122,7 +122,7 @@ badge until the next reboot prewarms it.
 
 To add or refresh an embedded logo, put its source PNG in `sim/logo_src/` and
 run `python sim/build_logo_arrays.py`. Embedded logos increase firmware flash
-usage, so the bundled set is intentionally limited to AMD.
+usage, so the bundled set is limited to the 11 symbols returned by `logos_data::find()`.
 
 ## stock-api endpoints
 

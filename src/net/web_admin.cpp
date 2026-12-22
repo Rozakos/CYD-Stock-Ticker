@@ -160,7 +160,12 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
     // The page never shows the token, so a blank field means "unchanged".
     if (api.length() == 0) api = g_settings->apiKey();
     else if (api == "-")   api = "";
-    g_settings->update(api, ref.toInt(), web_admin_page::symbols_csv(*g_settings));
+    long refresh = ref.toInt();
+    if (refresh < (long)cfg::MIN_REFRESH_SECONDS || refresh > 3600) {
+      send_error(req, 400, "refresh_s must be 15..3600");
+      return;
+    }
+    g_settings->update(api, (uint32_t)refresh, web_admin_page::symbols_csv(*g_settings));
     redirect_to_settings(req);
   });
 
@@ -168,7 +173,7 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
     String sym = req->hasParam("symbol", true) ? req->getParam("symbol", true)->value() : "";
     sym.trim();
     sym.toUpperCase();
-    if (sym.length() > 0 && sym.length() <= 12) {
+    if (valid_symbol(sym)) {
       auto syms = g_settings->symbols();
       bool exists = false;
       for (const auto& existing : syms) {
@@ -207,7 +212,7 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
 
   // Machine-readable identity for the Rozakos Home app's LAN discovery
   // (mDNS confirm + subnet-scan probe). Contract:
-  // docs/device-discovery-protocol.md — keep fields in sync with the app.
+  // Keep these fields in sync with the Rozakos Home app.
   g_server.on("/api/device-info", HTTP_GET, [](AsyncWebServerRequest* req) {
     JsonDocument d;
     d["id"]        = device_identity::deviceId();

@@ -17,7 +17,7 @@ Symbols without a PNG fall back to a colored letter badge
 folder can stay empty if you don't want to bundle art.
 
 ----------------------------------------------------------------
-A starter set of 50 logos (38 stocks + 12 cryptos) is shipped in
+A starter set of 11 stock logos is shipped in
 this folder, resized to 48x48 from:
 
   Stocks  : https://github.com/nvstly/icons (MIT)
