@@ -2,6 +2,8 @@
 
 Stock ticker firmware for the ESP32-2432S028R "Cheap Yellow Display".
 
+A printable desk case is in [`case/`](case/README.md).
+
 Architecture overview: [`docs/firmware-architecture.html`](docs/firmware-architecture.html).
 
 - **Stack**: PlatformIO + Arduino-ESP32, LovyanGFX, LVGL 9.x, ArduinoJson v7, ESPAsyncWebServer.
@@ -186,7 +188,7 @@ LDR (GPIO 34) and RGB LED (GPIO 4/16/17) are not yet used.
 
 ## Troubleshooting
 
-- **White screen, no draw**: confirm `board_build.partitions = min_spiffs.csv`
+- **White screen, no draw**: confirm `board_build.partitions = huge_app.csv`
   is in effect and the build didn't run out of IRAM. Lower the SPI clock in
   `src/display/lgfx_cyd.hpp` from `40000000` to `27000000` if you see tearing.
 - **Screen is scrambled / "noise" / wrong colors**: you likely have the

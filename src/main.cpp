@@ -296,7 +296,7 @@ void setup() {
   }
 
   g_gfx.init();
-  g_gfx.setRotation(1);   // landscape, USB-C/header at left
+  g_gfx.setRotation(1);   // landscape, USB ports on the viewer's right
   g_gfx.setBrightness(255);
   g_gfx.fillScreen(0x0000);
 
