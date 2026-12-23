@@ -28,6 +28,11 @@
 
 namespace {
 
+// Survives ESP.restart(), random after power-on, hence the magic value. Set
+// when the transport watchdog restarts the board, cleared by the first reply.
+constexpr uint32_t kRestartMagic = 0x57444F47;
+RTC_NOINIT_ATTR uint32_t g_watchdogRestarted;
+
 LGFX_CYD       g_gfx;
 SettingsStore  g_settings;
 QuoteStore     g_quoteStore;
@@ -135,8 +140,39 @@ void netTask(void*) {
   // self-heals. A clean reboot is the only reliable unwedge; boots are
   // cheap (settings + logo cache persist, prewarm remounts the icons).
   uint32_t deadFetchCycles = 0;
+  // If the last restart did not help, the internet or the server is down, not
+  // our TCP stack: keep the last prices on screen and try a restart rarely.
+  auto deadCyclesBeforeRestart = [] {
+    return g_watchdogRestarted == kRestartMagic ? 60u : 5u;
+  };
+  uint32_t lastSavedNetTry = millis();   // setup AP: last try of the saved WiFi
+  uint32_t linkLostAt      = 0;
   for (;;) {
     captive_portal::loop();
+
+    // Setup AP up although WiFi is saved: the router was off or slow when we
+    // booted (after a power cut it often starts later than the board). Try the
+    // saved network again every 90 s unless a phone is using the portal.
+    if (wifi_mgr::apActive() && g_settings.wifiSsid().length() &&
+        !captive_portal::busy() && !ble_prov::active() &&
+        millis() - lastSavedNetTry > 90000) {
+      captive_portal::end();
+      wifi_mgr::retrySta(g_settings);
+      if (wifi_mgr::apActive()) captive_portal::begin(g_settings);
+      lastSavedNetTry = millis();
+    }
+    // Lost the link while running: the core reconnects by itself for most
+    // reasons but not all, so nudge it once a minute.
+    if (sta_services_up && !wifi_mgr::connected() && !wifi_mgr::apActive()) {
+      if (linkLostAt == 0) linkLostAt = millis();
+      if (millis() - linkLostAt > 60000) {
+        log_w("[wifi] link down for a minute, reconnecting");
+        WiFi.reconnect();
+        linkLostAt = millis();
+      }
+    } else {
+      linkLostAt = 0;
+    }
 
     // --- BLE provisioning: a phone wrote WiFi credentials -----------------
     // The NimBLE callback only stashes the creds; do the (blocking) join here
@@ -168,9 +204,11 @@ void netTask(void*) {
     }
 
     if (wifi_mgr::connected()) {
+      ap_mode_was = false;
       bringUpStaServices();
-      if (lastFetch == 0 ||
-          millis() - lastFetch > g_settings.refreshSeconds() * 1000UL) {
+      uint32_t every = g_settings.refreshSeconds();
+      if (every > 60 && g_quoteStore.problem().length()) every = 60;   // retry sooner
+      if (lastFetch == 0 || millis() - lastFetch > every * 1000UL) {
         // Never start HTTP/TLS work on a starved heap: a web-admin page
         // render transiently takes ~20 KB, and driving lwIP into ENOMEM
         // mid-request is what wedges its DNS client for good (heap
@@ -184,9 +222,11 @@ void netTask(void*) {
           lastFetch = millis();
           if (fetcher::sawHttpResponseThisCycle()) {
             deadFetchCycles = 0;
-          } else if (++deadFetchCycles >= 5) {
+            g_watchdogRestarted = 0;
+          } else if (++deadFetchCycles >= deadCyclesBeforeRestart()) {
             log_e("[net] no HTTP response for %u cycles with WiFi up — "
                   "TCP stack wedged, restarting", (unsigned)deadFetchCycles);
+            g_watchdogRestarted = kRestartMagic;
             delay(200);
             ESP.restart();
           } else if (deadFetchCycles == 2) {
@@ -221,9 +261,6 @@ void netTask(void*) {
       xSemaphoreTake(g_lvglMu, portMAX_DELAY);
       wifi_setup_screen::show(wifi_mgr::apSsid(), wifi_mgr::apPass());
       xSemaphoreGive(g_lvglMu);
-    } else if (wifi_mgr::connected() && ap_mode_was) {
-      // STA came up after a captive-portal save.
-      ap_mode_was = false;
     }
 
     // --- BLE advertising lifecycle ----------------------------------------

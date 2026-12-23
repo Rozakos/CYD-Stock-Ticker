@@ -12,6 +12,9 @@ void begin(SettingsStore& settings);
 void end();
 
 // Must be ticked from the net task to service DNS requests.
+// A phone is on the setup AP, or new credentials are about to be tried.
+bool busy();
+
 void loop();
 
 }  // namespace captive_portal

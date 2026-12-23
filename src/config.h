@@ -22,7 +22,7 @@ inline constexpr uint32_t MIN_REFRESH_SECONDS     = 15;
 inline constexpr const char* SETTINGS_PATH = "/settings.json";
 
 // Reported over BLE device-info (and useful for any future about screen).
-inline constexpr const char* FW_VERSION = "1.0.0";
+inline constexpr const char* FW_VERSION = "1.1.0";
 
 // How long BLE stays advertising after boot (or a "setup" action) so a phone
 // can (re)provision even when the device already has valid WiFi creds. Once

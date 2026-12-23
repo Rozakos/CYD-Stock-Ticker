@@ -478,6 +478,9 @@ RuntimeLogo* cachedRuntimeLogo(const String& symbol, const String& path,
     // and dropping TLS for it would buy a full re-handshake per fetch cycle
     // forever. The badge stays up instead.
     if (oom) g_decode_starved.store(true, std::memory_order_relaxed);
+    // Not a memory problem: the same file fails the same way every time. Report
+    // it settled, or the 3 s sweep re-reads it and redraws the badge forever.
+    else if (capMiss) *capMiss = true;
     return nullptr;
   }
   g_runtime_cache.push_back(CachedLogo{symbol, sig, logo});

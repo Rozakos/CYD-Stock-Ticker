@@ -139,13 +139,18 @@ void build_once() {
   lv_label_set_text(g_url, "Configure at http://<ip>/");
 }
 
+// lv_label_set_text repaints even when the text is the same.
+void set_text(lv_obj_t* label, const char* text) {
+  if (strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
+}
+
 void refresh() {
   bool up = WiFi.status() == WL_CONNECTED;
-  lv_label_set_text(g_ssid, up ? WiFi.SSID().c_str() : "not connected");
+  set_text(g_ssid, up ? WiFi.SSID().c_str() : "not connected");
   lv_obj_set_style_text_color(
       g_ssid, up ? styles::up_color() : styles::dn_color(), 0);
 
-  lv_label_set_text(g_ip, up ? WiFi.localIP().toString().c_str() : "—");
+  set_text(g_ip, up ? WiFi.localIP().toString().c_str() : "—");
 
   char buf[64];
   if (up) {
@@ -153,11 +158,11 @@ void refresh() {
   } else {
     snprintf(buf, sizeof(buf), "—");
   }
-  lv_label_set_text(g_rssi, buf);
+  set_text(g_rssi, buf);
 
   if (!g_settings) return;
   snprintf(buf, sizeof(buf), "%lus", (unsigned long)g_settings->refreshSeconds());
-  lv_label_set_text(g_refresh, buf);
+  set_text(g_refresh, buf);
 
   auto syms = g_settings->symbols();
   String joined;
@@ -166,19 +171,19 @@ void refresh() {
     joined += syms[i];
   }
   if (joined.length() == 0) joined = "—";
-  lv_label_set_text(g_syms, joined.c_str());
+  set_text(g_syms, joined.c_str());
 
   bool has_key = g_settings->apiKey().length() > 0;
-  lv_label_set_text(g_key, has_key ? "set" : "not set");
+  set_text(g_key, has_key ? "set" : "not set");
   lv_obj_set_style_text_color(
       g_key, has_key ? styles::up_color() : styles::dn_color(), 0);
 
   if (up) {
     snprintf(buf, sizeof(buf), "Configure at http://%s/",
              WiFi.localIP().toString().c_str());
-    lv_label_set_text(g_url, buf);
+    set_text(g_url, buf);
   } else {
-    lv_label_set_text(g_url, "Configure once connected.");
+    set_text(g_url, "Configure once connected.");
   }
 }
 
@@ -197,6 +202,9 @@ void show() {
 
 void tick() {
   if (!g_active) return;
+  static uint32_t last = 0;
+  if (millis() - last < 1000) return;
+  last = millis();
   refresh();
 }
 

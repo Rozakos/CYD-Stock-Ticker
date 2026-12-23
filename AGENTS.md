@@ -60,7 +60,10 @@ is a self-hosted yfinance proxy at `https://rozakos.eu/stocks/api/v1`
   `symbol`, `last`, `change_pct`, `closes`; `/history/{sym}` keeps
   `points[].last`.
 - **HTTPS**: one persistent HTTP/1.1 `WiFiClientSecure` + `HTTPClient`
-  connection, verified against the pinned GTS WE1 intermediate.
+  connection, verified against root CAs (`API_ROOT_CAS`, one loaded at a
+  time to save heap; it moves to the next when a chain does not verify).
+  **Never pin an intermediate**: Cloudflare swaps them on renewal, and the
+  WE1 pin locked every board out on 2026-12-21.
   Requests consume `Content-Length` exactly; a failed reused socket reconnects
   and retries once. `cfg::API_TLS_VERIFY` defaults true.
 - **stock-api auth**: every request sends `Authorization: Bearer <token>`
@@ -200,7 +203,7 @@ src/
     web_admin.{h,cpp}            AsyncWebServer: /settings, /add, /delete,
                                  /shares, /api/device-info (no auth)
     web_admin_page.h             shared /settings HTML (also rendered by the sim)
-    tls_ca_cert.h                pinned GTS WE1 intermediate
+    tls_ca_cert.h                trusted root CAs (Google, Let's Encrypt)
 
   settings/
     settings_store.{h,cpp}       LittleFS-backed runtime settings (wifi creds,
@@ -423,6 +426,25 @@ One sim caveat worth knowing:
 logos to compile-time ARGB8888 C arrays — see the Logos section above.)
 
 ## Recently shipped (most recent first)
+
+- **Certificate lockout fix + recovery review** (2026-12-23, fw 1.1.0). Built
+  and unit-tested, **not yet run on a board**; there is no OTA, so it goes on
+  over USB (partition table unchanged, settings and logos survive).
+  - rozakos.eu was renewed under Google WE6 on 2026-12-21 and the pinned WE1
+    failed every request. Trust is now a list of roots, see the invariants.
+  - A failed refresh keeps the last good prices and their timestamp instead of
+    blanking them, and retries within 60 s. With no data yet the status bar says
+    why (`cert error`, `token refused`, `HTTP n`, `no server`, `no API token`).
+  - Wi-Fi: a board that fell back to its setup AP after a power cut retries the
+    saved network every 90 s (not while a phone is on the AP or BLE is in use).
+    The dead-network restart backs off from 5 to 60 cycles if a restart did not
+    help. The "Saved" page is sent before the AP goes away.
+  - Settings are written to a new file and renamed, so a power cut mid-save
+    cannot wipe them.
+  - Detail screen: retry works after "no data", the chart retries on the next
+    refresh, and prices from 10k up (BTC, BRK-A) get correct axis labels.
+  - List screen: snapshot only on new data, not four times a second; a long
+    press no longer eats the next tap; a broken logo no longer redraws forever.
 
 - **Logo path mismatch fixed + unused logos pruned** (2026-10-11, Claude Opus 5.5,
   built + native tests, not flashed): the fetcher stored logos sanitized

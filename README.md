@@ -163,8 +163,9 @@ Base URL: `https://rozakos.eu/stocks/api/v1`. Both calls send
 The HTTP client keeps one HTTP/1.1 TLS connection alive across quote, logo, and
 history requests. It sends `Accept-Encoding: identity`, consumes exact
 `Content-Length` bodies where required, and reconnects once if a reused socket
-is stale. TLS verifies the API server against the pinned GTS WE1 intermediate
-in `src/net/tls_ca_cert.h`; `cfg::API_TLS_VERIFY` defaults to `true`. JSON
+is stale. TLS verifies the API server against the long-lived root CAs in
+`src/net/tls_ca_cert.h` (Google and Let's Encrypt, the two Cloudflare issues
+from), so a routine certificate renewal needs no new firmware; `cfg::API_TLS_VERIFY` defaults to `true`. JSON
 parsing uses an ArduinoJson `Filter` so streamed JSON bodies never land fully
 in RAM.
 
@@ -215,9 +216,9 @@ LDR (GPIO 34) and RGB LED (GPIO 4/16/17) are not yet used.
   | 502  | Yahoo upstream failed and the server had no cached fallback for this symbol. Usually transient; the next refresh works. |
   | 503  | `/history` is unreachable because the server's `DATABASE_URL` isn't configured. List screen still works. |
 
-  Certificate failures usually mean the device clock did not synchronize or
-  the API's certificate chain changed. Update `src/net/tls_ca_cert.h` rather
-  than disabling verification; `cfg::API_TLS_VERIFY = false` is intended only
+  `cert error` in the status bar means the device clock did not synchronize or
+  the API moved to a root CA that is not in `src/net/tls_ca_cert.h`. Add the
+  root there rather than disabling verification; `cfg::API_TLS_VERIFY = false` is intended only
   for temporary diagnosis.
 
   Smoke-test from any machine to isolate device vs server:
