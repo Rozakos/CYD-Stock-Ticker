@@ -99,6 +99,14 @@ class QuoteStore {
   // Snapshot copy under lock.
   std::vector<Quote> snapshot() const;
   time_t             lastUpdate() const;
+  // Changes on every setQuotes(), also when the time stays the same. Lets the
+  // UI skip the snapshot copy while nothing is new.
+  uint32_t           revision() const { return _revision; }
+
+  // Why quotes are not arriving, in a few words for the status bar
+  // ("cert error", "token refused", ...). Empty while they are.
+  void   setProblem(const String& text);
+  String problem() const;
 
   // Detail history (single slot, last fetched).
   void    setHistory(History h);
@@ -127,6 +135,8 @@ class QuoteStore {
   mutable SemaphoreHandle_t _mu = nullptr;
   std::vector<Quote> _quotes;
   time_t             _lastUpdate = 0;
+  String             _problem;
+  volatile uint32_t  _revision   = 0;
   History            _history;
   HistoryRequest     _pendingHistory;
   bool               _historyPending = false;

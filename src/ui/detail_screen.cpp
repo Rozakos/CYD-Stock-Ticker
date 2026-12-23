@@ -76,7 +76,8 @@ static const char* kMonths[] = {
 };
 
 static const float kSteps[] = {
-    0.5f, 1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000, 2000, 5000
+    0.1f, 0.2f, 0.5f, 1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000, 2000, 5000,
+    10000, 20000, 50000, 100000, 200000   // BTC-USD, BRK-A over long ranges
 };
 
 QuoteStore* g_store    = nullptr;
@@ -90,6 +91,7 @@ bool        g_showed_err = false;
 // a later range switch we keep a clean blank+spinner instead of flickering
 // the sparkline in before the requested range arrives.
 bool        g_first_load = true;
+bool        g_fallback_shown = false;   // sparkline drawn for this request
 // g_range_idx = range currently DISPLAYED on the chart (what the chart's
 // data and the active-button highlight both reflect).
 // g_pending_range_idx = range the user most recently asked for; a fetch
@@ -192,7 +194,10 @@ void on_range_clicked(lv_event_t* e) {
   // driver.
   int idx = (int)(intptr_t)lv_event_get_user_data(e);
   if (idx < 0 || idx >= kNumRanges) return;
-  if (idx == g_range_idx) return;   // already on this range
+  // Already shown or already loading. After an error the same button retries.
+  // (Comparing with g_range_idx made "no data" on the default range permanent
+  // and ignored a tap back to the old range while another one was loading.)
+  if (idx == g_pending_range_idx && !g_showed_err) return;
   // Commit the pending range and highlight its button IMMEDIATELY so the tap
   // gets instant visual acknowledgement (the data and accent colour still
   // catch up in render_history). g_range_idx — the "displayed" range — only
@@ -230,6 +235,7 @@ void start_history_fetch() {
   g_loading    = true;
   g_showed_err = false;
   g_rendered   = false;
+  g_fallback_shown = false;
   // Clear the previous range's curve and pop a prominent spinner so the
   // switch reads as "loading" right away instead of looking frozen until the
   // network round-trip lands. The marker/fill go with it (stale geometry).
@@ -969,9 +975,9 @@ void tick() {
   if (!g_active || !g_store) return;
 
   // Error state — pop the "no data" label, stop showing the spinner,
-  // leave buttons interactive for a retry. Revert the pending range to
-  // the displayed one so a retap of the same button re-issues the fetch
-  // (dedupe in on_range_clicked compares against g_range_idx).
+  // leave buttons interactive for a retry, and let the next quote refresh
+  // retry by itself (g_rendered). The highlight goes back to the last range
+  // that worked.
   if (g_loading && g_store->historyError()) {
     g_loading = false;
     if (g_silent) {
@@ -987,6 +993,7 @@ void tick() {
     if (g_spinner)   lv_obj_add_flag   (g_spinner,   LV_OBJ_FLAG_HIDDEN);
     if (g_err_label) lv_obj_remove_flag(g_err_label, LV_OBJ_FLAG_HIDDEN);
     g_showed_err = true;
+    g_rendered   = true;
     return;
   }
 
@@ -1020,6 +1027,7 @@ void tick() {
     g_loading    = false;
     g_rendered   = true;
     g_silent     = false;
+    g_showed_err = false;
     g_first_load = false;   // future switches keep blank+spinner, no flicker
     return;
   }
@@ -1028,7 +1036,7 @@ void tick() {
   // we skip this — a clean blank + spinner is clearer than flickering the
   // sparkline in for a moment. Don't latch g_rendered so the real result
   // still takes over when it arrives.
-  if (!g_first_load) return;
+  if (!g_first_load || g_fallback_shown) return;
   // The fallback is a DAILY sparkline. For the 1D intraday view it would flash
   // a day-scale curve that doesn't match the real intraday shape before the
   // API call lands — show the spinner alone for 1D instead.
@@ -1040,6 +1048,7 @@ void tick() {
       fallback.interval = "daily";
       fallback.closes   = q.sparkline;
       render_history(fallback);
+      g_fallback_shown = true;
       return;
     }
   }

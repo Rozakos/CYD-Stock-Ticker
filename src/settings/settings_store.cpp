@@ -81,10 +81,23 @@ void SettingsStore::save() const {
   doc["wifi_ssid"]  = _wifiSsid;
   doc["wifi_pass"]  = _wifiPass;
 
+  // Write a new file and swap it in. Writing over the old one meant a power
+  // cut at the wrong moment lost the Wi-Fi password, token and watchlist.
+  // LittleFS renames atomically over an existing file.
   fs_littlefs::Guard g;
-  File f = LittleFS.open(cfg::SETTINGS_PATH, "w");
-  serializeJson(doc, f);
+  const String tmp = String(cfg::SETTINGS_PATH) + ".new";
+  File f = LittleFS.open(tmp, "w");
+  if (!f) {
+    log_e("[settings] cannot open %s", tmp.c_str());
+    return;
+  }
+  const size_t want = measureJson(doc);
+  const size_t got  = serializeJson(doc, f);
   f.close();
+  if (got != want || !LittleFS.rename(tmp, cfg::SETTINGS_PATH)) {
+    log_e("[settings] save failed (%u of %u bytes)", (unsigned)got, (unsigned)want);
+    LittleFS.remove(tmp);
+  }
 }
 
 String SettingsStore::apiKey() const {

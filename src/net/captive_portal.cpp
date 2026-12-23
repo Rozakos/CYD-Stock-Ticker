@@ -16,6 +16,7 @@ DNSServer*       g_dns      = nullptr;
 AsyncWebServer*  g_server   = nullptr;
 SettingsStore*   g_settings = nullptr;
 bool             g_pendingReconnect = false;
+uint32_t         g_savedAt  = 0;
 String           g_scan_options;
 
 String htmlEscape(const String& in) {
@@ -125,6 +126,7 @@ void handleSave(AsyncWebServerRequest* req) {
         ssid.c_str(), (unsigned)pass.length());
   if (g_settings) g_settings->setWifi(ssid, pass);
   req->send(200, "text/html", savedPage(ssid));
+  g_savedAt = millis();
   g_pendingReconnect = true;
 }
 
@@ -178,9 +180,12 @@ void end() {
   g_scan_options = "";
 }
 
+bool busy() { return g_pendingReconnect || WiFi.softAPgetStationNum() > 0; }
+
 void loop() {
   if (g_dns) g_dns->processNextRequest();
-  if (g_pendingReconnect && g_settings) {
+  // Give the "Saved" page a second to reach the phone before the AP goes away.
+  if (g_pendingReconnect && g_settings && millis() - g_savedAt > 1000) {
     g_pendingReconnect = false;
     SettingsStore* s = g_settings;   // end() clears g_settings — capture first
     log_i("[portal] reconnect requested");

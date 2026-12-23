@@ -152,21 +152,12 @@ void open_detail_async(void*) {
   detail_screen::show(g_store, g_pending_open_sym);
 }
 
-// Per-row long-press has to suppress the click that would otherwise fire
-// on release (LVGL fires both LONG_PRESSED and CLICKED for the same gesture
-// by default). The static flag is set when LONG_PRESSED fires and consumed
-// by the next CLICKED on the same row, then reset.
-bool g_swallow_next_click = false;
 // Set by the long-press handler — tick() picks this up and triggers the
 // reorder rebuild. We don't clean the list from inside the event handler
 // because LVGL would use-after-free the obj on dispatch return.
 bool g_favourites_dirty = false;
 
 void on_row_click(lv_event_t* e) {
-  if (g_swallow_next_click) {
-    g_swallow_next_click = false;
-    return;
-  }
   const char* sym = static_cast<const char*>(lv_event_get_user_data(e));
   if (!sym) return;
   snprintf(g_pending_open_sym, sizeof(g_pending_open_sym), "%s", sym);
@@ -177,8 +168,11 @@ void on_row_long_press(lv_event_t* e) {
   const char* sym = static_cast<const char*>(lv_event_get_user_data(e));
   if (!sym || !g_settings) return;
   g_settings->toggleFavourite(sym);
-  g_swallow_next_click = true;
-  g_favourites_dirty   = true;
+  g_favourites_dirty = true;
+  // Ignore the rest of this touch, so letting go does not also open the chart.
+  // (A "swallow the next click" flag used to do this, but the reorder deletes
+  // the row under the finger, so the flag survived and ate the next real tap.)
+  if (lv_indev_t* touch = lv_indev_active()) lv_indev_wait_release(touch);
 }
 
 // The row's heap-allocated symbol string (shared by the click + long-press
@@ -566,7 +560,9 @@ void update_status(time_t lastUpdate, const std::vector<Quote>& quotes) {
   uint32_t refresh_s = g_settings ? g_settings->refreshSeconds() : 60;
 
   if (lastUpdate == 0) {
-    snprintf(buf, sizeof(buf), "—");
+    String why = g_store ? g_store->problem() : String();
+    snprintf(buf, sizeof(buf), "%s", why.length() ? why.c_str() : "—");
+    if (why.length()) color = lv_color_hex(0xfbbf24);
   } else if (clock_sane && age > (long)(refresh_s * 2 + 5)) {
     snprintf(buf, sizeof(buf), "stale %lds", age);
     color = lv_color_hex(0xfbbf24);
@@ -782,9 +778,10 @@ void tick() {
   // handshake in flight). Skip it; `lastSeen` stays put, so returning to the
   // list rebuilds once with the latest quotes.
   if (detail_screen::active()) return;
-  static time_t lastSeen = 0;
-  auto quotes = g_store->snapshot();
-  time_t lu = g_store->lastUpdate();
+  static uint32_t lastSeen    = 0;
+  static uint32_t lastStatus  = 0;
+  static bool     rowsMissing = true;
+  uint32_t rev = g_store->revision();
   if (g_favourites_dirty) {
     // Wipe rows so the next rebuild_rows call rebuilds in the new order.
     // The symbol set is the same — just the partition order changed — so
@@ -792,15 +789,23 @@ void tick() {
     lv_obj_clean(g_list);
     g_rows.clear();
     g_favourites_dirty = false;
+    rowsMissing = true;
   }
-  if (lu != lastSeen || g_rows.size() != quotes.size()) {
-    rebuild_rows(quotes);
-    lastSeen = lu;
+  if (g_rows.empty()) rowsMissing = true;   // releaseRows() while detail was up
+  // The snapshot copies every quote with its sparkline, dozens of small heap
+  // blocks. Take it for new data, and once a second for the status bar (stale
+  // counter, WiFi glyph, holdings), not on every 250 ms tick.
+  bool newData = rev != lastSeen || rowsMissing;
+  if (newData || millis() - lastStatus >= 1000) {
+    lastStatus = millis();
+    auto quotes = g_store->snapshot();
+    if (newData) {
+      rebuild_rows(quotes);
+      lastSeen = rev;
+      rowsMissing = false;
+    }
+    update_status(g_store->lastUpdate(), quotes);
   }
-  // Every tick, not just on refresh: the stale countdown and the WiFi
-  // glyph have to keep moving between quote updates. Cheap when idle —
-  // update_status skips the label write when the text hasn't changed.
-  update_status(lu, quotes);
 
   // Retry sweep for logos whose decode was deferred under heap pressure.
   // When that happens the net task drops its TLS session (see netTask), so

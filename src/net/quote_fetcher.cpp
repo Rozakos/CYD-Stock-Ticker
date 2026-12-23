@@ -6,6 +6,7 @@
 #include <HTTPClient.h>
 #include <LittleFS.h>
 #include <WiFiClientSecure.h>
+#include <mbedtls/x509.h>
 
 #include <time.h>
 #include <algorithm>
@@ -24,6 +25,8 @@ namespace {
 WiFiClientSecure g_apiClient;
 HTTPClient g_apiHttp;
 bool g_apiTransportReady = false;
+size_t g_rootCa = 0;            // index into API_ROOT_CAS currently trusted
+bool g_certRejected = false;    // last connect failed on certificate checks
 
 void prepareApiTransport() {
   if (g_apiTransportReady) return;
@@ -35,8 +38,8 @@ void prepareApiTransport() {
     if (time(nullptr) < 1704067200) {
       log_w("[tls] clock not synchronized; certificate validation may fail");
     }
-    g_apiClient.setCACert(API_TLS_CA_CERT);
-    log_i("[tls] pinned GTS WE1 CA; verification required");
+    g_apiClient.setCACert(API_ROOT_CAS[g_rootCa].pem);
+    log_i("[tls] trusting %s; verification required", API_ROOT_CAS[g_rootCa].name);
   } else {
     g_apiClient.setInsecure();
     log_w("[tls] certificate verification disabled");
@@ -63,10 +66,25 @@ void abortApiRequest() {
 // status back; cleared at the top of fetchQuotes. See header.
 bool g_sawHttpResponse = false;
 
+// True when the last connect failed because the server's certificate does not
+// chain to the root we trust. lastError() keeps its old value when the name
+// lookup fails, so rule that out first.
+bool certificateRejected(const String& url) {
+  if (!cfg::API_TLS_VERIFY) return false;
+  int from = url.indexOf("//") + 2;
+  String host = url.substring(from, url.indexOf('/', from));
+  IPAddress ip;
+  if (!WiFi.hostByName(host.c_str(), ip)) return false;
+  char text[8];
+  return g_apiClient.lastError(text, sizeof(text)) == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+}
+
 int startApiGet(const String& url, const String& token) {
   prepareApiTransport();
 
-  for (uint8_t attempt = 0; attempt < 2; ++attempt) {
+  size_t rootsTried = 0;
+  bool staleRetried = false;
+  for (;;) {
     bool reused = g_apiClient.connected();
     if (!g_apiHttp.begin(g_apiClient, url)) {
       log_w("[http] begin failed: %s", url.c_str());
@@ -84,19 +102,36 @@ int startApiGet(const String& url, const String& token) {
 
     uint32_t started = millis();
     int code = g_apiHttp.GET();
-    if (code > 0) g_sawHttpResponse = true;   // server reachable (any status)
     log_i("[http] %s %s -> %d in %ums", reused ? "reuse" : "connect",
           url.c_str(), code, (unsigned)(millis() - started));
-    if (!reused && code >= 0) {
-      log_i("[tls] connected heap free=%u maxblk=%u",
-            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+    if (code > 0) {
+      g_sawHttpResponse = true;   // server reachable (any status)
+      g_certRejected = false;
     }
-    if (code >= 0 || !reused || attempt != 0) return code;
+    if (code >= 0) {
+      if (!reused) {
+        log_i("[tls] connected heap free=%u maxblk=%u",
+              (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+      }
+      return code;
+    }
 
-    log_w("[http] stale keep-alive (%d), reconnecting once", code);
+    if (reused) {
+      if (staleRetried) return code;
+      staleRetried = true;
+      log_w("[http] stale keep-alive (%d), reconnecting once", code);
+      abortApiRequest();
+      continue;
+    }
+
+    g_certRejected = certificateRejected(url);
+    if (g_certRejected) g_sawHttpResponse = true;   // server reached: a reboot cannot help
+    if (!g_certRejected || ++rootsTried >= API_ROOT_CA_COUNT) return code;
+    log_w("[tls] certificate not signed under %s", API_ROOT_CAS[g_rootCa].name);
     abortApiRequest();
+    g_rootCa = (g_rootCa + 1) % API_ROOT_CA_COUNT;
+    g_apiClient.setCACert(API_ROOT_CAS[g_rootCa].pem);
   }
-  return HTTPC_ERROR_CONNECTION_REFUSED;
 }
 
 // Set when fetchLogo skips a download because no contiguous block was left
@@ -105,8 +140,10 @@ int startApiGet(const String& url, const String& token) {
 bool g_logoFetchStarved = false;
 
 bool fetchAndParse(const String& url, const String& token,
-                   const JsonDocument& filter, JsonDocument& doc) {
+                   const JsonDocument& filter, JsonDocument& doc,
+                   int* status = nullptr) {
   int code = startApiGet(url, token);
+  if (status) *status = code;
 
   if (code != 200) {
     log_w("HTTP %d %s", code, url.c_str());
@@ -366,6 +403,16 @@ bool fetchLogo(const String& symbol, const String& token) {
   return ok;
 }
 
+// Fill symbols without a new price from the previous snapshot.
+void keepLastGood(std::vector<Quote>& out, const std::vector<Quote>& before) {
+  for (Quote& q : out) {
+    if (q.fresh) continue;
+    for (const Quote& old : before) {
+      if (old.fresh && old.symbol == q.symbol) { q = old; break; }
+    }
+  }
+}
+
 }  // namespace
 
 namespace fetcher {
@@ -381,10 +428,14 @@ bool sawHttpResponseThisCycle() { return g_sawHttpResponse; }
 // GET /stocks?symbols=A,B -> { quotes: [{symbol,last,change_pct,closes}, ...] }
 bool fetchQuotes(SettingsStore& settings, QuoteStore& store) {
   auto syms = settings.symbols();
-  if (syms.empty()) return false;
+  if (syms.empty()) {
+    store.setQuotes({}, store.lastUpdate());   // last symbol removed: clear its row
+    return false;
+  }
   String token = settings.apiKey();
   if (!token.length()) {
     log_w("no api token configured");
+    store.setProblem("no API token");
     return false;
   }
 
@@ -402,6 +453,8 @@ bool fetchQuotes(SettingsStore& settings, QuoteStore& store) {
     out.push_back(std::move(q));
   }
 
+  int lastCode = 0;
+  bool gotAny = false;
   static constexpr size_t kBatchMaxSymbols = 16;
   for (size_t first = 0; first < syms.size(); first += kBatchMaxSymbols) {
     size_t last = first + kBatchMaxSymbols;
@@ -426,7 +479,7 @@ bool fetchQuotes(SettingsStore& settings, QuoteStore& store) {
 
     String url = String(cfg::API_BASE) + "/stocks?symbols=" + requested;
     JsonDocument doc;
-    if (!fetchAndParse(url, token, filter, doc)) continue;
+    if (!fetchAndParse(url, token, filter, doc, &lastCode)) continue;
 
     for (JsonVariantConst item : doc["quotes"].as<JsonArrayConst>()) {
       String symbol = item["symbol"] | "";
@@ -487,6 +540,7 @@ bool fetchQuotes(SettingsStore& settings, QuoteStore& store) {
       }
 
       if (found->fresh) {
+        gotAny = true;
         if (found->extended()) {
           log_i("[%s] %.2f (%+.2f%%) %s %.2f (%+.2f%%)", found->symbol.c_str(),
                 found->last, found->changePct,
@@ -502,6 +556,21 @@ bool fetchQuotes(SettingsStore& settings, QuoteStore& store) {
     }
   }
 
+  if (!gotAny) {
+    // Keep the last good prices and their time on screen. Storing the empty
+    // result with a new timestamp blanked every row on a single failed request
+    // and hid it, because the "stale" warning looks at that timestamp.
+    keepLastGood(out, store.snapshot());
+    store.setQuotes(std::move(out), store.lastUpdate());
+    if (g_certRejected)         store.setProblem("cert error");
+    else if (lastCode == 401 || lastCode == 403) store.setProblem("token refused");
+    else if (lastCode > 0 && lastCode != 200)    store.setProblem(String("HTTP ") + lastCode);
+    else if (lastCode < 0)      store.setProblem("no server");
+    else                        store.setProblem("no data");
+    return true;
+  }
+  store.setProblem("");
+
   for (const auto& sym : syms) {
     fetchLogo(sym, token);
     vTaskDelay(pdMS_TO_TICKS(150));  // gentle on the API between calls
@@ -515,6 +584,7 @@ bool fetchQuotes(SettingsStore& settings, QuoteStore& store) {
     releaseApiConnection();
   }
 
+  keepLastGood(out, store.snapshot());   // a symbol missing from one reply
   time_t now;
   time(&now);
   store.setQuotes(std::move(out), now);
@@ -533,7 +603,10 @@ bool fetchHistory(SettingsStore& settings, QuoteStore& store,
                   uint32_t gen) {
   if (!symbol.length()) return false;
   String token = settings.apiKey();
-  if (!token.length()) return false;
+  if (!token.length()) {
+    if (store.historyGenCurrent(gen)) store.setHistoryError(true);   // or the spinner never ends
+    return false;
+  }
 
   JsonDocument filter;
   filter["interval"]          = true;

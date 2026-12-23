@@ -8,6 +8,7 @@ void QuoteStore::setQuotes(std::vector<Quote> q, time_t epoch) {
   xSemaphoreTake(_mu, portMAX_DELAY);
   _quotes = std::move(q);
   _lastUpdate = epoch;
+  _revision = _revision + 1;
   xSemaphoreGive(_mu);
 }
 
@@ -23,6 +24,19 @@ time_t QuoteStore::lastUpdate() const {
   time_t v = _lastUpdate;
   xSemaphoreGive(_mu);
   return v;
+}
+
+void QuoteStore::setProblem(const String& text) {
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  _problem = text;
+  xSemaphoreGive(_mu);
+}
+
+String QuoteStore::problem() const {
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  String copy = _problem;
+  xSemaphoreGive(_mu);
+  return copy;
 }
 
 void QuoteStore::setHistory(History h) {
