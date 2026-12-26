@@ -23,6 +23,9 @@ bool dump_png(const std::string& path);
 // and a release event. Useful for scripted UI checks from sim_main.
 void inject_click(int x, int y, int down_ms = 60);
 
+// One run of pixels straight into the framebuffer (the boot logo).
+void fill_run(int x, int y, int w, uint16_t color);
+
 void shutdown();
 
 }  // namespace sim_bridge

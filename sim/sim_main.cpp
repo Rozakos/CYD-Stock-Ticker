@@ -14,6 +14,8 @@
 #include "../src/config.h"
 #include "../src/net/quote_store.h"
 #include "../src/net/web_admin_page.h"
+#include "../src/power/battery.h"
+#include "../src/ui/splash.h"
 #include "../src/settings/settings_store.h"
 #include "../src/ui/detail_screen.h"
 #include "../src/ui/list_screen.h"
@@ -116,7 +118,9 @@ int main(int argc, char** argv) {
     }
 
     HtmlFileWriter writer{fp};
-    web_admin_page::write_settings_page(writer, settings);
+    web_admin_page::PageModel model;
+    web_admin_page::load_model(model, settings);
+    web_admin_page::write_settings_page(writer, model);
     std::fclose(fp);
     std::fprintf(stderr, "wrote %s\n", args.web_settings_out.c_str());
     return 0;
@@ -126,6 +130,12 @@ int main(int argc, char** argv) {
 
   // Let LittleFS find the project's logo PNGs as a read-only overlay.
   LittleFS.read_overlay = args.data_root;
+
+  if (args.screen == "splash") {
+    for (int y = 0; y < cfg::SCREEN_H; ++y) sim_bridge::fill_run(0, y, cfg::SCREEN_W, 0xFFFF);
+    splash::draw(cfg::SCREEN_W, cfg::SCREEN_H, sim_bridge::fill_run);
+    return sim_bridge::dump_png(args.png_out) ? 0 : 1;
+  }
 
   QuoteStore    store;
   SettingsStore settings;
@@ -141,6 +151,12 @@ int main(int argc, char** argv) {
     settings.setShares("AAPL", 10.0f);
     settings.setShares("NVDA", 2.0f);
   }
+
+  // BATT_PIN_MV=1930 in the environment turns the battery readout on.
+  PowerSettings power = settings.power();
+  power.battery = std::getenv("BATT_PIN_MV") != nullptr;
+  settings.setPower(power);
+  battery::poll(power.battery, millis());
 
   styles::init();
   logos::prepareRuntimeDecoder();

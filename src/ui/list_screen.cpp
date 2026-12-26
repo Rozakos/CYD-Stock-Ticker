@@ -629,9 +629,12 @@ void update_status(time_t lastUpdate, const std::vector<Quote>& quotes) {
     }
     if (any && prev > 0.0f) {
       float day_pl = (total - prev) / prev * 100.0f;
-      // Whole dollars keep the status bar narrow even for large totals.
-      snprintf(buf, sizeof(buf), "$%lu %s%.2f%%",
-               (unsigned long)(total + 0.5f),
+      // Whole dollars keep the status bar narrow even for large totals; with
+      // the battery shown too, six digits no longer fit.
+      const bool thousands = g_shortTitle && total >= 100000.0f;
+      snprintf(buf, sizeof(buf), "$%lu%s %s%.2f%%",
+               (unsigned long)((thousands ? total / 1000.0f : total) + 0.5f),
+               thousands ? "k" : "",
                day_pl >= 0.0f ? LV_SYMBOL_UP : LV_SYMBOL_DOWN,
                fabsf(day_pl));
       color = day_pl >= 0.0f ? styles::up_color() : styles::dn_color();

@@ -1,6 +1,8 @@
 #include "sim_lvgl_bridge.h"
 
+#ifndef SIM_HEADLESS
 #include <SDL2/SDL.h>
+#endif
 #include <lvgl.h>
 
 #include <chrono>
@@ -26,11 +28,14 @@ std::string        g_data_root;
 // Authoritative framebuffer (RGB565 — same layout LVGL hands us).
 std::vector<uint16_t> g_fb;
 
+bool          g_quit     = false;
+
+#ifndef SIM_HEADLESS
 // SDL surfaces only created in Window mode.
 SDL_Window*   g_window   = nullptr;
 SDL_Renderer* g_renderer = nullptr;
 SDL_Texture*  g_texture  = nullptr;
-bool          g_quit     = false;
+#endif
 
 // LVGL draw buffers (partial mode).
 constexpr uint32_t LINES = 32;
@@ -107,6 +112,7 @@ void init_fs_driver() {
 }
 
 void init_sdl() {
+#ifndef SIM_HEADLESS
   if (SDL_Init(SDL_INIT_VIDEO) != 0) {
     std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
     return;
@@ -117,6 +123,9 @@ void init_sdl() {
   g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED);
   g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGB565,
                                 SDL_TEXTUREACCESS_STREAMING, g_w, g_h);
+#else
+  std::fprintf(stderr, "built without SDL2: use --headless\n");
+#endif
 }
 
 }  // namespace
@@ -148,6 +157,7 @@ void init(Mode mode, int width, int height, const std::string& data_root) {
 bool tick() {
   lv_timer_handler();
 
+#ifndef SIM_HEADLESS
   if (g_mode == Mode::Window) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
@@ -166,6 +176,7 @@ bool tick() {
     }
     if (g_quit) return false;
   }
+#endif
   return true;
 }
 
@@ -202,11 +213,17 @@ bool dump_png(const std::string& path) {
   return stbi_write_png(path.c_str(), g_w, g_h, 3, rgb.data(), g_w * 3) != 0;
 }
 
+void fill_run(int x, int y, int w, uint16_t color) {
+  for (int i = 0; i < w; ++i) g_fb[y * g_w + x + i] = color;
+}
+
 void shutdown() {
+#ifndef SIM_HEADLESS
   if (g_texture)  { SDL_DestroyTexture(g_texture);   g_texture  = nullptr; }
   if (g_renderer) { SDL_DestroyRenderer(g_renderer); g_renderer = nullptr; }
   if (g_window)   { SDL_DestroyWindow(g_window);     g_window   = nullptr; }
   if (g_mode == Mode::Window) SDL_Quit();
+#endif
 }
 
 }  // namespace sim_bridge

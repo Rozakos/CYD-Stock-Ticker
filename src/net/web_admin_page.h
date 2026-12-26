@@ -83,6 +83,7 @@ inline const char PAGE_HEAD_P[] PROGMEM =
   ".wide input:not([type=checkbox]),.wide select,.wide button{width:100%}"
   ".wide button{margin-top:14px}"
   ".row{display:flex;gap:8px}.row input{flex:1;text-transform:uppercase}"
+  "input::placeholder{text-transform:none}"
   "ul{list-style:none;padding:0;margin:0}"
   "li{background:var(--card);border:1px solid var(--border);border-radius:12px;"
   "padding:8px 10px;margin-bottom:8px}"
@@ -397,7 +398,7 @@ void write_settings_page(Writer& out, const PageModel& m) {
   out.print(F("> Battery monitor</label>"
               "<p class=hint>Needs the sense wire, see docs/battery-sense.md.</p>"
               "<label for=ds>Dim the screen when not touched</label><select id=ds name=dim_s>"));
-  write_option(out, -1, m.power.dimAfter, "Default (never; 1 minute with battery monitor)");
+  write_option(out, -1, m.power.dimAfter, "Default: 1 min on battery, else never");
   write_option(out, 0, m.power.dimAfter, "Never");
   write_option(out, 30, m.power.dimAfter, "After 30 seconds");
   write_option(out, 60, m.power.dimAfter, "After 1 minute");

@@ -168,6 +168,8 @@ void build_once() {
 
   g_refresh = add_kv(data, "Refresh");
   g_syms    = add_kv(data, "Symbols");
+  // One line with dots: a wrapping list pushed the rows below off the screen.
+  lv_obj_set_height(g_syms, lv_font_get_line_height(lv_obj_get_style_text_font(g_syms, LV_PART_MAIN)));
   g_key     = add_kv(data, "API key");
 
   // Footer with web admin URL — sits naturally below the cards in flex flow.
