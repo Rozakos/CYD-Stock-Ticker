@@ -18,6 +18,11 @@ C:\msys64\usr\bin\bash -lc "pacman -S --needed --noconfirm `
 
 ## Build & run
 
+Without SDL2 (Linux, PNG output only):
+`cmake -S sim -B sim/build -DSIM_HEADLESS=ON && cmake --build sim/build -j2`.
+`--screen=splash` renders the boot logo; `BATT_PIN_MV=1930` shows the battery.
+For the web admin with live handlers see `sim/web_mock/`.
+
 ```powershell
 .\sim\build_sim.ps1
 

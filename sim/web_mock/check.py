@@ -59,11 +59,12 @@ def message(response):
     status, head, _ = response
     if status != 303:
         return f"status {status}"
-    page = req("GET", head["location"])[2].decode()
-    at = page.find("role=alert>")
+    page = req("GET", head["location"].split("#")[0])[2].decode()
+    at = page.find("data-m><span>")
     if at < 0:
-        at = page.find("role=status>")
-    return html.unescape(page[page.find(">", at) + 1:page.find("</div>", at)])
+        return ""
+    at += len("data-m><span>")
+    return html.unescape(page[at:page.find("</span>", at)])
 
 
 def start(work, seed=None, env=None):
@@ -127,7 +128,7 @@ def run(work):
     check("refresh saved", "Settings saved" in
           message(post("/settings", {"refresh_s": "45", "api_key": ""})))
     check("blank token kept", '"api_key":"demo-token-1234"' in stored())
-    check("bad shares", "Shares not saved" in message(post("/shares", {"symbol": "AAPL", "qty": "x"})))
+    check("bad shares", "Shares of AAPL not saved" in message(post("/shares", {"symbol": "AAPL", "qty": "x"})))
     post("/shares", {"symbol": "NVDA", "qty": "2,5"})
     check("shares", "NVDA=2.50" in stored())
 
@@ -140,15 +141,49 @@ def run(work):
     post("/delete", {"symbol": "^GSPC"})
     check("delete", "^GSPC" not in symbols())
 
+    # Every form comes back to where it was used, and Undo puts a stock back.
+    post("/add", {"symbol": "AMD"})
+    post("/move", {"symbol": "AMD", "dir": "up"})
+    post("/shares", {"symbol": "AMD", "qty": "4"})
+    before = symbols()
+    at = before.index("AMD")
+    r = post("/delete", {"symbol": "AMD"})
+    check("remove anchor", r[1]["location"] == "/settings?m=removed&s=AMD#undo")
+    page = req("GET", "/settings?m=removed&s=AMD")[2].decode()
+    check("undo offered in place", "action=/undo" in page and
+          page.index("id=undo") < page.index("id='s-" + before[at + 1]))
+    r = post("/undo", {})
+    check("undo", symbols() == before and r[1]["location"].endswith("#s-AMD"))
+    check("undo keeps shares", "data-n='4.00'" in req("GET", "/settings")[2].decode())
+    check("undo only once", "action=/undo" not in req("GET", "/settings?m=removed&s=AMD")[2].decode())
+    post("/delete", {"symbol": "AMD"})
+    for head_ in ({"Origin": "http://evil.example"}, {"Sec-Fetch-Site": "cross-site"}):
+        check(f"cross-site undo {head_}", post("/undo", {}, headers=head_)[0] == 403)
+    for path, form, anchor in (("/add", {"symbol": "?"}, "#add"),
+                               ("/shares", {"symbol": "AAPL", "qty": "x"}, "#s-AAPL"),
+                               ("/settings", {"refresh_s": "1"}, "#data"),
+                               ("/power", {}, "#power"),
+                               ("/password", {"action": "set", "new": "a"}, "#pw")):
+        check(f"anchor {anchor}", post(path, form)[1]["location"].endswith(anchor))
+    check("row opens", "<details open>" in req("GET", "/settings?m=shares&s=AAPL")[2].decode())
+    state = json.loads(req("GET", "/api/state")[2])
+    check("state age", 0 <= state["age"] < 600 and state["refresh_s"] == 45)
+
     for i in range(20):
         post("/add", {"symbol": f"X{i}"})
     check("limit 16", len(symbols()) == 16)
+    post("/delete", {"symbol": "X1"})
+    post("/add", {"symbol": "LAST"})
+    check("undo cannot pass the limit",
+          "full" in post("/undo", {})[1]["location"] and len(symbols()) == 16)
+    post("/delete", {"symbol": "LAST"})
+    post("/add", {"symbol": "X1"})
     check("full message", "list is full" in message(post("/add", {"symbol": "ZZZ"})))
 
     # A message code or symbol from the address cannot inject anything.
     page = req("GET", "/settings?m=dup&s=%3Cscript%3Ealert(1)")[2]
-    check("no reflected input", b"alert(1)" not in page and b"That symbol is already" in page)
-    check("unknown code", b"role=alert><" not in req("GET", "/settings?m=%3Cb%3E")[2])
+    check("no reflected input", b"alert(1)" not in page and b"That stock is already" in page)
+    check("unknown code", b"data-m><span>" not in req("GET", "/settings?m=%3Cb%3E")[2])
 
     # Cross-site posts, with no password set.
     n = len(symbols())
@@ -165,7 +200,7 @@ def run(work):
                                 headers={"Origin": "http://" + HOST})[0] == 303)
 
     # Battery and screen.
-    check("battery off by default", b"id=bat " not in req("GET", "/settings")[2])
+    check("battery off by default", b"<span id=bat hidden>" in req("GET", "/settings")[2])
     check("state without battery", "battery" not in json.loads(req("GET", "/api/state")[2]))
     check("bad power", "choose values" in message(post("/power", {"dim_s": "x"})))
     post("/power", {"bat": "1", "dim_s": "300", "dim_level": "25"})
@@ -195,7 +230,7 @@ def run(work):
                        ("/move", {"symbol": "AAPL", "dir": "down"}),
                        ("/shares", {"symbol": "AAPL", "qty": "9"}),
                        ("/settings", {"refresh_s": "99"}), ("/power", {}),
-                       ("/password", {"action": "remove", "current": "s3cret-pw"})):
+                       ("/password", {"action": "remove", "current": "s3cret-pw"}), ("/undo", {})):
         r = post(path, form, cookie="cyd_s=" + "0" * 32)
         check(f"locked out {path}", r[0] == 303 and r[1]["location"] == "/settings")
     check("unchanged", len(symbols()) == n and "AAPL=9" not in stored()

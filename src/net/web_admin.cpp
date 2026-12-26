@@ -34,6 +34,13 @@ QuoteStore*     g_quotes   = nullptr;
 webauth::Sessions g_sessions;
 webauth::Lockout  g_lockout;
 
+// The last removed stock, for Undo. One slot; gone after a restart.
+struct Removed {
+  String symbol;
+  size_t index = 0;
+  size_t size  = 0;   // list length before it was removed
+} g_removed;
+
 String header_value(AsyncWebServerRequest* req, const char* name) {
   return req->hasHeader(name) ? req->getHeader(name)->value() : String();
 }
@@ -87,13 +94,24 @@ void redirect(AsyncWebServerRequest* req, const char* message = nullptr,
   if (message) {
     to += "?m=";
     to += message;
-    // Only characters that need no escaping, apart from ^.
-    if (symbol.length()) {
+    // Only checked symbols get here: nothing needs escaping apart from ^.
+    String safe;
+    for (size_t i = 0; i < symbol.length(); ++i) {
+      if (symbol[i] == '^') safe += "%5E";
+      else safe += symbol[i];
+    }
+    if (safe.length()) {
       to += "&s=";
-      for (size_t i = 0; i < symbol.length(); ++i) {
-        if (symbol[i] == '^') to += "%5E";
-        else to += symbol[i];
-      }
+      to += safe;
+    }
+    // Come back to the place on the page where it happened.
+    if (const auto* m = web_admin_page::find_message(message)) {
+      if (m->where == 'a' || (m->where == 'r' && !safe.length())) to += "#add";
+      else if (m->where == 'r') { to += "#s-"; to += safe; }
+      else if (m->where == 'u') to += "#undo";
+      else if (m->where == 'd') to += "#data";
+      else if (m->where == 'p') to += "#power";
+      else                      to += "#pw";
     }
   }
   AsyncWebServerResponse* response = req->beginResponse(303, "text/plain", "");
@@ -189,6 +207,9 @@ void send_page(AsyncWebServerRequest* req, bool login, const char* message = nul
     model->message = req->getParam("m")->value();
     const String s = req->hasParam("s") ? req->getParam("s")->value() : String();
     if (webcheck::valid_symbol(s.c_str())) model->messageSymbol = s;
+    if (model->messageSymbol.length() && model->messageSymbol == g_removed.symbol) {
+      model->undoIndex = (int)g_removed.index;
+    }
   }
   // `index` is how much of the body has already gone out, which is exactly
   // the offset this chunk starts at. Returning 0 ends the response, which
@@ -294,7 +315,7 @@ void handle_power(AsyncWebServerRequest* req) {
   p.dimAfter = (int)a;
   p.dimLevel = (int)l;
 
-  const char* message = "saved";
+  const char* message = "powersaved";
   String volts = form_value(req, "cal_v");
   volts.trim();
   if (volts.length()) {
@@ -400,11 +421,11 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
     float value = 0.0f;   // empty or 0 clears the holding
     if (!webcheck::valid_symbol(sym.c_str())) { redirect(req, "badsym"); return; }
     if (qty.length() && !webcheck::parse_decimal(qty.c_str(), value)) {
-      redirect(req, "badqty");
+      redirect(req, "badqty", sym);
       return;
     }
     g_settings->setShares(sym, value);
-    redirect(req, "shares");
+    redirect(req, "shares", sym);
   });
 
   // By symbol, not by position: the list may have been reordered since the
@@ -416,7 +437,7 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
     if (webcheck::move_item(syms, sym, form_value(req, "dir") == "up" ? -1 : 1)) {
       save_symbols(syms);
     }
-    redirect(req, "moved");
+    redirect(req, "moved", webcheck::valid_symbol(sym.c_str()) ? sym : String());
   });
 
   g_server.on("/delete", HTTP_POST, [](AsyncWebServerRequest* req) {
@@ -425,12 +446,34 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
     auto syms = g_settings->symbols();
     for (size_t i = 0; i < syms.size(); ++i) {
       if (syms[i] != sym) continue;
+      g_removed.symbol = sym;
+      g_removed.index  = i;
+      g_removed.size   = syms.size();
       syms.erase(syms.begin() + i);
       save_symbols(syms);
       redirect(req, "removed", webcheck::valid_symbol(sym.c_str()) ? sym : String());
       return;
     }
     redirect(req);
+  });
+
+  // Puts the last removed stock back in its place. Its shares were never
+  // dropped (they are stored by symbol).
+  g_server.on("/undo", HTTP_POST, [](AsyncWebServerRequest* req) {
+    if (!may_change(req)) return;
+    const String sym = g_removed.symbol;
+    auto syms = g_settings->symbols();
+    bool present = false;
+    for (const auto& s : syms) present = present || s == sym;
+    if (!sym.length() || present) { redirect(req); return; }
+    // Something else was added meanwhile: the limit holds.
+    const size_t cap = g_removed.size > kMaxSymbols ? g_removed.size : kMaxSymbols;
+    if (syms.size() + 1 > cap) { redirect(req, "full"); return; }
+    const size_t at = g_removed.index < syms.size() ? g_removed.index : syms.size();
+    syms.insert(syms.begin() + at, sym);
+    save_symbols(syms);
+    g_removed.symbol = "";
+    redirect(req, "restored", webcheck::valid_symbol(sym.c_str()) ? sym : String());
   });
 
   // Machine-readable identity for the Rozakos Home app's LAN discovery
@@ -475,7 +518,17 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
       if (q.session != Session::Unknown) session = q.session;
     }
     if (const char* name = session_name(session)) d["market_state"] = name;
-    d["updated"] = (long long)g_quotes->lastUpdate();
+    const time_t updated = g_quotes->lastUpdate();
+    const time_t now = time(nullptr);
+    d["updated"] = (long long)updated;
+    // For the web page: seconds since the last refresh, by the board's own
+    // clock, so the browser's clock does not matter.
+    if (updated == 0)                  d["age"] = nullptr;
+    else if (now >= updated)           d["age"] = (long)(now - updated);
+    else                               d["age"] = 0;
+    d["refresh_s"] = g_settings->refreshSeconds();
+    const String problem = g_quotes->problem();
+    if (problem.length()) d["problem"] = problem;
     const PowerSettings p = g_settings->power();
     if (p.battery) {
       const battery::State b = battery::state(p.batteryCal);

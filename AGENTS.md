@@ -87,7 +87,7 @@ is a self-hosted yfinance proxy at `https://rozakos.eu/stocks/api/v1`
 
 ## Memory budget (the part that bites)
 
-Last clean build: **RAM 29.9%**, **Flash 64.2%** (huge_app slot). Static DRAM
+Last clean build (1.2.0): **RAM 30.0%**, **Flash 68.2%** (huge_app slot). Static DRAM
 is the link-time constraint; runtime **heap** is the bigger operational
 constraint. Levers:
 
@@ -200,10 +200,14 @@ src/
                                  docs/ble-provisioning-protocol.md)
     mdns_svc.{h,cpp}             mDNS responder: <deviceId>.local + _rozakos._tcp
     device_identity.h            MAC-derived device id shared by mDNS + /api/device-info
-    web_admin.{h,cpp}            AsyncWebServer: /settings, /add, /delete,
-                                 /shares, /api/device-info (no auth)
+    web_admin.{h,cpp}            AsyncWebServer: /settings (+ /add /delete
+                                 /undo /move /shares /power /password /login
+                                 /logout), /logo.png, /api/{device-info,state,
+                                 settings}
     web_admin_page.h             shared /settings HTML (also rendered by the sim)
     tls_ca_cert.h                trusted root CAs (Google, Let's Encrypt)
+
+  power/battery.{h,cpp}          GPIO35 battery sense (docs/battery-sense.md)
 
   settings/
     settings_store.{h,cpp}       LittleFS-backed runtime settings (wifi creds,
@@ -221,6 +225,9 @@ src/
     wifi_setup_screen.{h,cpp}    fullscreen QR + instructions shown in AP mode
 
   util/
+    web_checks.h web_auth.h      input checks, origin check, password hash,
+    sha256.h battery_math.h      sessions, battery curve, dimming. No Arduino
+    dimmer.h                     deps: host-tested in test/test_logic
     interpolate.{h,cpp}          PCHIP smoothing (shared with sim + unit tests)
     area_fill.{h,cpp}            gradient polyline fill under chart/sparklines
 ```
@@ -318,6 +325,28 @@ src/
 - **Settings screen**: read-only. Editing happens in the web admin (no
   on-device keyboard). The screen pulls live WiFi info each tick and
   exposes the `http://<ip>/` URL so the user knows where to go.
+
+## Web admin, battery, dimming, boot logo (1.2.0)
+
+- **Every form post goes through `may_change`** (same-site + login). New
+  routes must too. GET `/api/*` stays open for the Rozakos Home app, which
+  sends no password.
+- **Page writers must be side-effect free** and read only the `PageModel`:
+  they re-run for every chunk. CSS and script are inline on purpose (fewer
+  parallel connections on this heap); only logo and favicon are extra
+  requests, cached for good (`?v=` in the URL, bump it when they change).
+- **Logo artwork** (`sim/brand_src/`) is never recoloured or redrawn; on dark
+  backgrounds it sits on white. `python sim/build_brand.py` regenerates
+  `src/ui/brand_data.h`.
+- **The boot logo stays up because `uiTask` does not call LVGL until netTask
+  has chosen a screen** (20 s cap). It is drawn from RLE with no heap; do not
+  switch it to `drawPng` (its decoder buffers would cut the boot-time block).
+- **Battery ADC**: `adc_power_acquire()` on first use, because powering the
+  SAR ADC glitches GPIO36/39 (touch IRQ/MISO). Nothing touches the ADC while
+  the monitor is off.
+- **Host checks**: `pio test -e native`, `sim/web_mock/` (real `web_admin.cpp`
+  on a PC), `cmake -S sim -B sim/build -DSIM_HEADLESS=ON` (no SDL2 needed,
+  `--screen=splash`, `BATT_PIN_MV=1930`).
 
 ## Debugging Range Percentages
 
@@ -426,6 +455,12 @@ One sim caveat worth knowing:
 logos to compile-time ARGB8888 C arrays — see the Logos section above.)
 
 ## Recently shipped (most recent first)
+
+- **1.2.0** (2026-12-27): web page redesign (messages, undo, reorder, live
+  prices, holdings, 16-stock limit), optional web password, battery sense,
+  idle dimming, boot logo. **Built and host-tested, not run on a board.**
+  Check on target first: `[heap]` lines while the page is open with 16
+  stocks (page is ~29 KB, was ~23 KB), login, touch wake, battery reading.
 
 - **Certificate lockout fix + recovery review** (2026-12-23, fw 1.1.0). Built
   and unit-tested, **not yet run on a board**; there is no OTA, so it goes on
@@ -1019,7 +1054,7 @@ has a head start.
 ## CI (self-hosted Jenkins)
 
 `https://jenkins.rozakos.eu` — job **`CYD-Stock-Ticker-MB`**, a *multibranch* pipeline defined
-by the `Jenkinsfile` in this repo. Every push to `main` builds, runs the 5 Unity unit tests (`pio test -e native`) and reports the image size against the 3 MB `huge_app` slot. Triggered by
+by the `Jenkinsfile` in this repo. Every push to `main` builds, runs the Unity unit tests (`pio test -e native`) and reports the image size against the 3 MB `huge_app` slot. Triggered by
 a GitHub webhook through a Cloudflare Tunnel, with a 5-minute rescan as a fallback.
 
 ### Releasing

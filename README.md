@@ -15,8 +15,9 @@ Architecture overview: [`docs/firmware-architecture.html`](docs/firmware-archite
 
 - **List screen** — one row per symbol with the company logo (or a brand-colored letter badge), a 10-point sparkline, current price, and percent change with a colored up/down arrow. During pre/after-market the row headlines the extended-hours print and its change vs the regular close (Revolut-style). Auto-scrolls every 4 s when the list overflows. Outside regular hours the whole screen shifts to a purple-tinted night palette.
 - **Detail screen** — tap any row. Logo, large price (live, extended-hours-aware), percent change, and an area-filled trend chart with Y-axis price ticks, X-axis time/date ticks, and a current-price marker dot. A range selector (1D / 1W / 1M / 6M / 1Y / 5Y / Max) sits above the chart; **1D is the default and renders progressively** — the X axis spans the whole **extended-hours window (04:00–20:00 ET)** with faint divider lines at the regular open/close, its four time ticks snapped to the window edges and those dividers, and the line fills only the elapsed part of the day. Before the regular session opens this shows the live pre-market move; without the extended window (older server) it falls back to the regular session alone. 1D colors by day change vs the previous close (a gap-down day that climbs off the open still reads red); other ranges color first-to-last of the window. The displayed range silently re-fetches whenever a quote refresh lands, so the chart tracks the live session. A **back button** at the top-right returns to the list; tapping the chart does nothing.
-- **Status bar** — wifi indicator (green glyph when connected, red "no link" otherwise; tap it to forget the network and reboot into WiFi setup); a session-aware center title (PREMARKET / MARKET OPEN / AFTER HOURS / MARKET CLOSED from the API's `market_state`, with an amber sun disc while open and a crescent moon otherwise; static "MARKETS" fallback when the API omits the field); the right slot shows the portfolio total with day P/L when share quantities are configured (green/red, extended-hours-aware vs previous close), an amber "stale Ns" warning when no refresh lands for two intervals (+5 s), or the last-update HH:MM:SS clock otherwise; and a gear icon that opens the settings screen.
-- **Settings screen** — tap the gear. Read-only view of network state (SSID, IP, signal), refresh interval, symbols, and API-key status, plus the `http://<ip>/` URL to open the editable web admin. A **back button** at the top-right returns to the list.
+- **Start screen** — the Rozakos Industries logo on white while the board boots and joins Wi-Fi.
+- **Status bar** — wifi indicator (green glyph when connected, red "no link" otherwise; tap it to forget the network and reboot into WiFi setup); a session-aware center title (PREMARKET / MARKET OPEN / AFTER HOURS / MARKET CLOSED from the API's `market_state`, with an amber sun disc while open and a crescent moon otherwise; static "MARKETS" fallback when the API omits the field); the right slot shows the portfolio total with day P/L when share quantities are configured (green/red, extended-hours-aware vs previous close), an amber "stale Ns" warning when no refresh lands for two intervals (+5 s), or the last-update HH:MM:SS clock otherwise; and a gear icon that opens the settings screen. With the battery monitor on, a battery icon with a rough percent (`?` = no reading) joins it and the titles shorten.
+- **Settings screen** — tap the gear. Read-only view of network state (SSID, IP, signal), refresh interval, symbols, and API-key status, plus the `http://<ip>/` URL to open the editable web admin. When a web password is set, a **Remove password** button appears at the top. A **back button** at the top-right returns to the list.
 - **WiFi setup screen** — shown on first boot (or when no saved network connects): a QR code to join the device's setup AP plus a captive-portal page to enter credentials. Live status (Connecting… / Connected / failure reason) is shown on-device so no serial console is needed. Unprovisioned boots also advertise a BLE GATT provisioning service (`CYD-Ticker-XXXX`) for the Rozakos Home app — see `docs/ble-provisioning-protocol.md`. Once provisioning succeeds the device reboots into ticker mode; provisioned boots never start BLE (NimBLE's RAM footprint starves the TLS client — see AGENTS.md) and are discoverable over mDNS instead (`cyd-ticker-xxxx.local`, `_rozakos._tcp`, plus `GET /api/device-info`).
 
 ## Build & flash
@@ -50,43 +51,65 @@ pio run -t upload
 ## Web admin
 
 After boot, the serial monitor (and the on-device settings screen) prints the
-device IP. Open:
+device IP. Open `http://<device-ip>/settings`.
+
+- **Status line**: market state, "Updated N s ago", battery (if on). Old prices,
+  no prices and a lost connection are said plainly and the numbers are greyed.
+- **Stocks** (up to 16): price, change and extended-hours price, refreshed every
+  15 s while the tab is visible. Drag to reorder, or use **Edit** on a row for
+  shares, up/down and **Remove** (with Undo until the next removal or restart).
+- **Holdings**: with shares set, each row shows its value and the top shows a
+  total with today's change. The data carries no currency, so a total appears
+  only when every held symbol is a US ticker, an A/B share class or a `-USD`
+  pair; otherwise the page says which one stopped it.
+- **Settings cards**: refresh time and API token; battery and screen dimming;
+  password.
+
+Everything except live prices, drag and the Show buttons works without
+JavaScript.
+
+### Password
+
+Off by default. When set, the web page and every change need it (login form,
+session cookie, 5 wrong tries lock for 30 s). The board stores a salted hash.
+**This is plain HTTP on your home network**: the password keeps others out of
+the page, but it is not encrypted on the way. **Forgot it?** On the ticker tap
+the gear, then **Remove password**.
+
+Left open on purpose, so the Rozakos Home app keeps working (it sends no
+password): `GET /api/device-info`, `GET /api/state` and `GET /api/settings`
+(what the screen already shows; the token is never returned).
+`POST /api/settings` answers 401 with a message the app displays. The Wi-Fi
+setup portal is not covered by the password.
+
+Changing requests from another website are refused (Origin and Host checks).
+
+### Battery and screen
+
+The battery monitor is off by default and needs a sense wire:
+[`docs/battery-sense.md`](docs/battery-sense.md). Dimming: **Automatic** never
+dims, or dims after 1 minute with the monitor on. The touch that wakes the
+screen does nothing else.
+
+Changes persist to `/settings.json` and apply without a reboot. Updating from
+1.1.0 keeps settings and logos (same partition table; do not erase).
+
+### Working on the page without a board
 
 ```
-http://<device-ip>/settings
+sim/web_mock/build.sh            # needs g++ and one `pio run -e cyd`
+python3 sim/web_mock/check.py    # end-to-end checks of the real handlers
+cd /tmp && /path/to/sim/web_mock/build/web_mock 8931   # then open :8931
 ```
 
-No login is required; `/settings` opens directly on the LAN. The page uses the
-Rozakos Industries dark theme with the robot mark, wordmark, and footer.
-
-The page is rendered as a chunked HTTP response fed straight into AsyncTCP's
-buffer, so serving it needs no large contiguous allocation and works no matter
-how fragmented the heap is. `write_settings_page` is a linear, non-resumable
-writer, so each chunk re-runs it from the top and discards the bytes already
-sent — O(n²) in page size, but that's a handful of string-literal re-renders
-for a ~9 KB page and it costs zero heap. Keep the writer free of side effects
-(it runs several times per request) and prefer `Writer&` `print()` calls over
-building intermediate `String`s.
-
-The form lets you change:
-
-- Refresh interval in seconds (minimum 15)
-- API bearer token
-- Symbols through an add/delete table
-- Shares owned per symbol (the table's Shares column; 0 or blank clears the
-  holding) — drives the status bar's portfolio total + day P/L readout
-
-Changes persist to `/settings.json` and apply on the next refresh cycle — no
-reboot required.
-
-To preview the web admin without flashing, build the sim and run
-`cyd_sim.exe --web-settings=settings_web.html` from `sim/build/`, then open the
-generated HTML in a browser.
+The pages are sent as chunked responses with no page-sized buffer: each chunk
+re-runs the writer and skips what was sent, from a `PageModel` copied once per
+request. With 16 stocks the page is about 29 KB.
 
 ## Adding / removing tickers
 
-Use the web UI: add a ticker in the `Add symbol` form, or delete it from the
-symbols table. Next refresh picks up the new list.
+Use the web UI: add a ticker under `Stocks`, or open a row's `Edit` to remove
+it. Next refresh picks up the new list.
 
 Brand colors for badges are baked into `src/ui/styles.cpp`
 (`kBrandTable` — AAPL, MSFT, NVDA, TSLA, GOOG, AMZN, META, NFLX, AMD, INTC,
@@ -184,6 +207,7 @@ in RAM.
 | Touch SCLK | 25 |
 | Touch CS   | 33 |
 | Touch IRQ  | 36 |
+| Battery sense (optional) | 35 (P3 connector) |
 
 LDR (GPIO 34) and RGB LED (GPIO 4/16/17) are not yet used.
 

@@ -9,6 +9,7 @@
 
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "Arduino.h"
@@ -133,7 +134,19 @@ int main(int argc, char** argv) {
     quotes.push_back(q);
     ++i;
   }
-  store.setQuotes(quotes, std::time(nullptr));
+  // MOCK_AGE=600 makes the prices that old, MOCK_NODATA=1 gives none,
+  // MOCK_PROBLEM and MOCK_EXT=1 (after hours) do what they say.
+  if (std::getenv("MOCK_EXT") && !quotes.empty()) {
+    for (auto& q : quotes) {
+      q.session = Session::Post;
+      q.extPrice = q.last * 1.004f;
+      q.extChangePct = 0.4f;
+    }
+  }
+  const char* age = std::getenv("MOCK_AGE");
+  if (!std::getenv("MOCK_NODATA"))
+    store.setQuotes(quotes, std::time(nullptr) - (age ? std::atol(age) : 0));
+  if (const char* why = std::getenv("MOCK_PROBLEM")) store.setProblem(why);
   web_admin::begin(&settings, &store);
 
   const int server = socket(AF_INET, SOCK_STREAM, 0);
