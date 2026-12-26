@@ -106,7 +106,7 @@ inline const char PAGE_HEAD_P[] PROGMEM =
   ".q{margin-left:auto;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}"
   ".p{display:block;font-weight:600}.c{font-size:14px}.up{color:var(--up)}.dn{color:var(--dn)}"
   ".old .p,.old .c,.old .x{color:var(--muted);font-style:italic}"
-  ".handle{display:none;width:32px;height:52px;margin-left:-6px;align-items:center;"
+  ".handle{display:none;width:44px;height:52px;margin:0 -8px;align-items:center;"
   "justify-content:center;cursor:grab;touch-action:none;user-select:none;"
   "-webkit-user-select:none;color:var(--muted);font-size:22px;flex:none}.js .handle{display:flex}"
   "li>details>summary{position:absolute;top:4px;right:4px;width:52px;height:44px;list-style:none;"
