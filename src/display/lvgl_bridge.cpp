@@ -16,12 +16,11 @@ uint32_t     g_dimAfterMs = 0;
 uint8_t      g_dimBright  = 25;
 uint8_t      g_brightness = 255;
 
-// 1/15 screen × 2 buffers in DMA-capable internal RAM. Smaller buffers leave
-// headroom for the lodepng decoder and the larger font set.
+// One buffer of 16 lines, two bytes per pixel. A second one only helps when the
+// flush runs in the background (DMA); flush_cb waits for the panel. Count bytes,
+// not lv_color_t: that is 3 bytes in LVGL 9 whatever LV_COLOR_DEPTH says.
 constexpr uint32_t LINES = 16;
-constexpr uint32_t BUF_PX = cfg::SCREEN_W * LINES;
-DMA_ATTR lv_color_t g_buf1[BUF_PX];
-DMA_ATTR lv_color_t g_buf2[BUF_PX];
+alignas(LV_DRAW_BUF_ALIGN) uint8_t g_buf[cfg::SCREEN_W * LINES * 2];
 
 void flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* px) {
   const int32_t w = area->x2 - area->x1 + 1;
@@ -63,7 +62,7 @@ void init(LGFX_CYD* gfx) {
 
   lv_display_t* disp = lv_display_create(cfg::SCREEN_W, cfg::SCREEN_H);
   lv_display_set_flush_cb(disp, flush_cb);
-  lv_display_set_buffers(disp, g_buf1, g_buf2, sizeof(g_buf1),
+  lv_display_set_buffers(disp, g_buf, nullptr, sizeof(g_buf),
                          LV_DISPLAY_RENDER_MODE_PARTIAL);
 
   lv_indev_t* touch = lv_indev_create();
