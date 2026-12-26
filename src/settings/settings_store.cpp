@@ -64,6 +64,12 @@ void SettingsStore::load(const char* seedKey,
       _sharesCsv     = doc["shares"]      | "";
       _wifiSsid      = doc["wifi_ssid"]   | (seedWifiSsid ? seedWifiSsid : "");
       _wifiPass      = doc["wifi_pass"]   | (seedWifiPass ? seedWifiPass : "");
+      // Added in 1.2.0; absent in older files, which keeps everything off.
+      _webPassword      = doc["web_pass"]  | "";
+      _power.battery    = doc["bat_on"]    | false;
+      _power.batteryCal = doc["bat_cal"]   | 1000;
+      _power.dimAfter   = doc["dim_s"]     | -1;
+      _power.dimLevel   = doc["dim_level"] | 10;
     }
   }
 
@@ -80,6 +86,11 @@ void SettingsStore::save() const {
   doc["shares"]     = _sharesCsv;
   doc["wifi_ssid"]  = _wifiSsid;
   doc["wifi_pass"]  = _wifiPass;
+  doc["web_pass"]   = _webPassword;
+  doc["bat_on"]     = _power.battery;
+  doc["bat_cal"]    = _power.batteryCal;
+  doc["dim_s"]      = _power.dimAfter;
+  doc["dim_level"]  = _power.dimLevel;
 
   // Write a new file and swap it in. Writing over the old one meant a power
   // cut at the wrong moment lost the Wi-Fi password, token and watchlist.
@@ -228,6 +239,34 @@ void SettingsStore::setWifi(const String& ssid, const String& pass) {
   xSemaphoreTake(_mu, portMAX_DELAY);
   _wifiSsid = ssid;
   _wifiPass = pass;
+  save();
+  xSemaphoreGive(_mu);
+}
+
+PowerSettings SettingsStore::power() const {
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  PowerSettings v = _power;
+  xSemaphoreGive(_mu);
+  return v;
+}
+
+void SettingsStore::setPower(const PowerSettings& p) {
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  _power = p;
+  save();
+  xSemaphoreGive(_mu);
+}
+
+String SettingsStore::webPassword() const {
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  String v = _webPassword;
+  xSemaphoreGive(_mu);
+  return v;
+}
+
+void SettingsStore::setWebPassword(const String& record) {
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  _webPassword = record;
   save();
   xSemaphoreGive(_mu);
 }

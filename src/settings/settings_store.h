@@ -6,6 +6,19 @@
 
 #include <vector>
 
+// Battery monitor and idle dimming.
+struct PowerSettings {
+  bool battery  = false;
+  int  dimAfter = -1;     // seconds; 0 = never, -1 = default
+  int  dimLevel = 10;     // percent of full backlight
+  int  batteryCal = 1000; // permil
+
+  // Default: never, or one minute when running from a battery.
+  uint32_t dimSeconds() const {
+    return dimAfter >= 0 ? (uint32_t)dimAfter : (battery ? 60u : 0u);
+  }
+};
+
 class SettingsStore {
  public:
   // seedWifiSsid/seedWifiPass are written to LittleFS only on first boot
@@ -44,6 +57,13 @@ class SettingsStore {
               uint32_t refreshSeconds,
               const String& symbolsCsv);
 
+  PowerSettings power() const;
+  void setPower(const PowerSettings& p);
+
+  // Salted hash record of the web password (see util/web_auth.h); empty = off.
+  String webPassword() const;
+  void   setWebPassword(const String& record);
+
   // Captive portal saves the user's home WiFi here.
   void setWifi(const String& ssid, const String& pass);
 
@@ -59,4 +79,6 @@ class SettingsStore {
   String   _sharesCsv;   // "AAPL=10,MSFT=2.5" — see shares()/setShares()
   String   _wifiSsid;
   String   _wifiPass;
+  String   _webPassword;
+  PowerSettings _power;
 };

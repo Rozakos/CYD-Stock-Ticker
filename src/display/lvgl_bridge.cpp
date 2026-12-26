@@ -5,10 +5,16 @@
 
 #include "lgfx_cyd.hpp"
 #include "../config.h"
+#include "../util/dimmer.h"
 
 namespace {
 
 LGFX_CYD* g_gfx = nullptr;
+
+util::Dimmer g_dimmer;
+uint32_t     g_dimAfterMs = 0;
+uint8_t      g_dimBright  = 25;
+uint8_t      g_brightness = 255;
 
 // 1/15 screen × 2 buffers in DMA-capable internal RAM. Smaller buffers leave
 // headroom for the lodepng decoder and the larger font set.
@@ -29,7 +35,14 @@ void flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* px) {
 
 void touch_cb(lv_indev_t*, lv_indev_data_t* data) {
   uint16_t x = 0, y = 0;
-  if (g_gfx->getTouch(&x, &y)) {
+  const bool touched = g_gfx->getTouch(&x, &y);
+  const bool pass = g_dimmer.update(touched, millis(), g_dimAfterMs);
+  const uint8_t want = g_dimmer.dimmed() ? g_dimBright : 255;
+  if (want != g_brightness) {
+    g_brightness = want;
+    g_gfx->setBrightness(want);
+  }
+  if (pass) {
     data->state = LV_INDEV_STATE_PRESSED;
     data->point.x = x;
     data->point.y = y;
@@ -56,6 +69,11 @@ void init(LGFX_CYD* gfx) {
   lv_indev_t* touch = lv_indev_create();
   lv_indev_set_type(touch, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(touch, touch_cb);
+}
+
+void setDimming(uint32_t after_s, int level_pct) {
+  g_dimAfterMs = after_s * 1000UL;
+  g_dimBright  = (uint8_t)(255 * (level_pct < 0 ? 0 : level_pct > 100 ? 100 : level_pct) / 100);
 }
 
 }  // namespace bridge

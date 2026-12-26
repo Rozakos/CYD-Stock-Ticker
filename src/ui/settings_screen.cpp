@@ -22,10 +22,34 @@ lv_obj_t* g_refresh = nullptr;
 lv_obj_t* g_syms    = nullptr;
 lv_obj_t* g_key     = nullptr;
 lv_obj_t* g_url     = nullptr;
+lv_obj_t* g_nopw    = nullptr;   // "Remove password", only when one is set
 
 void on_back(lv_event_t*) {
   g_active = false;
   lv_screen_load(list_screen::screen());
+}
+
+// The way back in after a forgotten web password: it needs the device in hand.
+void on_remove_confirm(lv_event_t* e) {
+  auto* btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
+  if (g_settings) g_settings->setWebPassword("");
+  lv_obj_add_flag(g_nopw, LV_OBJ_FLAG_HIDDEN);
+  lv_msgbox_close_async(lv_obj_get_parent(lv_obj_get_parent(btn)));
+}
+
+void on_remove_cancel(lv_event_t* e) {
+  auto* btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
+  lv_msgbox_close_async(lv_obj_get_parent(lv_obj_get_parent(btn)));
+}
+
+void on_remove_click(lv_event_t*) {
+  lv_obj_t* mbox = lv_msgbox_create(nullptr);
+  lv_msgbox_add_title(mbox, "Web password");
+  lv_msgbox_add_text(mbox, "Remove the password of the web settings page?");
+  lv_obj_t* cancel = lv_msgbox_add_footer_button(mbox, "Cancel");
+  lv_obj_add_event_cb(cancel, on_remove_cancel, LV_EVENT_CLICKED, nullptr);
+  lv_obj_t* remove = lv_msgbox_add_footer_button(mbox, "Remove");
+  lv_obj_add_event_cb(remove, on_remove_confirm, LV_EVENT_CLICKED, nullptr);
 }
 
 // Caption/value row laid out as: [caption muted, fixed width] [value]
@@ -80,6 +104,21 @@ void build_once() {
   lv_obj_t* title = lv_label_create(header);
   lv_obj_add_style(title, &styles::sym_small, 0);
   lv_label_set_text(title, LV_SYMBOL_SETTINGS "  Settings");
+
+  g_nopw = lv_button_create(header);
+  lv_obj_remove_style_all(g_nopw);
+  lv_obj_set_size(g_nopw, LV_SIZE_CONTENT, 22);
+  lv_obj_set_style_radius(g_nopw, 6, LV_PART_MAIN);
+  lv_obj_set_style_pad_hor(g_nopw, 8, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(g_nopw, lv_color_hex(0x2a3548), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(g_nopw, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_ext_click_area(g_nopw, 8);
+  lv_obj_add_flag(g_nopw, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_add_event_cb(g_nopw, on_remove_click, LV_EVENT_CLICKED, nullptr);
+  lv_obj_t* nopw_lbl = lv_label_create(g_nopw);
+  lv_obj_add_style(nopw_lbl, &styles::status_text, 0);
+  lv_label_set_text(nopw_lbl, "Remove password");
+  lv_obj_center(nopw_lbl);
 
   // Real tappable back button (top-right), matching the detail screen.
   lv_obj_t* back = lv_button_create(header);
@@ -172,6 +211,9 @@ void refresh() {
   }
   if (joined.length() == 0) joined = "—";
   set_text(g_syms, joined.c_str());
+
+  if (g_settings->webPassword().length()) lv_obj_clear_flag(g_nopw, LV_OBJ_FLAG_HIDDEN);
+  else                                    lv_obj_add_flag(g_nopw, LV_OBJ_FLAG_HIDDEN);
 
   bool has_key = g_settings->apiKey().length() > 0;
   set_text(g_key, has_key ? "set" : "not set");

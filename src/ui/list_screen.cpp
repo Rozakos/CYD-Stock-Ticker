@@ -6,6 +6,7 @@
 
 #include "../config.h"
 #include "../net/quote_store.h"
+#include "../power/battery.h"
 #include "../settings/settings_store.h"
 #include "../util/area_fill.h"
 #include "../util/interpolate.h"
@@ -45,6 +46,7 @@ lv_obj_t*  g_sun_icon   = nullptr;
 lv_obj_t*  g_sun_mask   = nullptr;
 lv_obj_t*  g_updated    = nullptr;
 lv_obj_t*  g_gear       = nullptr;
+lv_obj_t*  g_battery    = nullptr;   // hidden unless the monitor is on
 lv_timer_t* g_rot_timer = nullptr;
 
 // Diameter of the status-bar sun/moon session badge, in px.
@@ -65,6 +67,7 @@ constexpr uint32_t NIGHT_ROW_PRESSED = 0x2b2452;
 // Drives the status-bar title + night palette. One symbol speaks for the
 // whole (US-equity) watchlist.
 Session g_session = Session::Unknown;
+bool    g_shortTitle = false;
 
 bool theme_night() {
   return g_session == Session::Pre || g_session == Session::Post ||
@@ -371,6 +374,19 @@ void update_spark(Row& r, const std::vector<float>& closes, bool up) {
 // Swap the market screen between the day palette and the night palette,
 // retitle the status bar for the session and show the sun (open) or
 // crescent moon (pre/post/closed). No-op when the session hasn't changed.
+// Short titles while the battery readout needs the room.
+void set_title() {
+  const bool s = g_shortTitle;
+  const char* title =
+      g_session == Session::Pre       ? (s ? "PRE" : "PREMARKET")
+      : g_session == Session::Regular ? (s ? "OPEN" : "MARKET OPEN")
+      : g_session == Session::Post    ? (s ? "AFTER" : "AFTER HOURS")
+      : g_session == Session::Closed  ? (s ? "CLOSED" : "MARKET CLOSED")
+                                      : "MARKETS";
+  lv_label_set_text(g_title, title);
+  log_i("[ui] session: %s", title);
+}
+
 void apply_market_theme(Session session) {
   if (session == g_session) return;
   g_session = session;
@@ -386,14 +402,7 @@ void apply_market_theme(Session session) {
     lv_obj_set_style_bg_color(r.obj, row_bg_pressed(), LV_STATE_PRESSED);
   }
 
-  const char* title =
-      session == Session::Pre     ? "PREMARKET"
-      : session == Session::Regular ? "MARKET OPEN"
-      : session == Session::Post  ? "AFTER HOURS"
-      : session == Session::Closed ? "MARKET CLOSED"
-                                   : "MARKETS";
-  lv_label_set_text(g_title, title);
-  log_i("[ui] session: %s", title);
+  set_title();
 
   if (session == Session::Unknown) {
     lv_obj_add_flag(g_sun_icon, LV_OBJ_FLAG_HIDDEN);
@@ -540,6 +549,40 @@ void refresh_wifi() {
   }
 }
 
+// Battery icon and rough percent. "?" means no reading (wire not connected).
+void update_battery() {
+  const PowerSettings p = g_settings ? g_settings->power() : PowerSettings();
+  static String shown;
+  if (p.battery != g_shortTitle) {
+    g_shortTitle = p.battery;
+    set_title();
+  }
+  char buf[24] = "";
+  lv_color_t color = styles::muted_color();
+  if (p.battery) {
+    const battery::State b = battery::state(p.batteryCal);
+    if (!b.valid) {
+      snprintf(buf, sizeof(buf), LV_SYMBOL_BATTERY_EMPTY " ?");
+      color = lv_color_hex(0xfbbf24);
+    } else {
+      const char* icon = b.percent > 80   ? LV_SYMBOL_BATTERY_FULL
+                         : b.percent > 55 ? LV_SYMBOL_BATTERY_3
+                         : b.percent > 30 ? LV_SYMBOL_BATTERY_2
+                         : b.low          ? LV_SYMBOL_WARNING
+                                          : LV_SYMBOL_BATTERY_1;
+      // "~": the percent is estimated from the voltage.
+      snprintf(buf, sizeof(buf), "%s ~%d%%", icon, b.percent);
+      if (b.low) color = styles::dn_color();
+    }
+  }
+  if (shown == buf) return;
+  shown = buf;
+  lv_label_set_text(g_battery, buf);
+  lv_obj_set_style_text_color(g_battery, color, 0);
+  if (*buf) lv_obj_clear_flag(g_battery, LV_OBJ_FLAG_HIDDEN);
+  else      lv_obj_add_flag(g_battery, LV_OBJ_FLAG_HIDDEN);
+}
+
 // Right side of the bar: portfolio total + day P/L when shares are
 // configured — holdings valued at the extended-hours-aware price against
 // the previous close backed out of the regular quote, so the day P/L
@@ -548,6 +591,7 @@ void refresh_wifi() {
 // With no holdings the slot keeps the last-update HH:MM:SS clock.
 void update_status(time_t lastUpdate, const std::vector<Quote>& quotes) {
   refresh_wifi();
+  update_battery();
 
   char buf[32];
   lv_color_t color = styles::muted_color();
@@ -728,6 +772,11 @@ void build(QuoteStore* store, SettingsStore* settings) {
   g_updated = lv_label_create(bar);
   lv_obj_add_style(g_updated, &styles::status_text, 0);
   lv_label_set_text(g_updated, "—");
+
+  g_battery = lv_label_create(bar);
+  lv_obj_add_style(g_battery, &styles::status_text, 0);
+  lv_label_set_text(g_battery, "");
+  lv_obj_add_flag(g_battery, LV_OBJ_FLAG_HIDDEN);
 
   g_gear = lv_label_create(bar);
   lv_obj_add_style(g_gear, &styles::status_text, 0);

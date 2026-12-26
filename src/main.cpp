@@ -6,6 +6,8 @@
 #include <lvgl.h>
 #include <time.h>
 
+#include <atomic>
+
 #include "config.h"
 #include "display/fs_littlefs.h"
 #include "display/lgfx_cyd.hpp"
@@ -17,12 +19,14 @@
 #include "net/quote_store.h"
 #include "net/web_admin.h"
 #include "net/wifi_mgr.h"
+#include "power/battery.h"
 #include "secrets.h"
 #include "settings/settings_store.h"
 #include "ui/detail_screen.h"
 #include "ui/list_screen.h"
 #include "ui/logos.h"
 #include "ui/settings_screen.h"
+#include "ui/splash.h"
 #include "ui/styles.h"
 #include "ui/wifi_setup_screen.h"
 
@@ -38,6 +42,11 @@ SettingsStore  g_settings;
 QuoteStore     g_quoteStore;
 SemaphoreHandle_t g_lvglMu = nullptr;
 
+// Set by netTask once it has picked the first screen. Until then LVGL does not
+// render, so the boot logo stays up without making the boot any longer.
+std::atomic<bool> g_firstScreen{false};
+constexpr uint32_t SPLASH_MAX_MS = 20000;   // never stay on the logo for good
+
 void uiTask(void*) {
   xSemaphoreTake(g_lvglMu, portMAX_DELAY);
   styles::init();
@@ -50,12 +59,25 @@ void uiTask(void*) {
   list_screen::build(&g_quoteStore, &g_settings);
   logos::releaseRuntimeDecoder();
   // Initial screen is chosen by netTask once it knows STA vs AP state;
-  // until then show a blank list screen.
+  // until then the boot logo stays on the panel.
   lv_screen_load(list_screen::screen());
   xSemaphoreGive(g_lvglMu);
 
+  const uint32_t started = millis();
+  while (!g_firstScreen && millis() - started < SPLASH_MAX_MS) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+
   uint32_t lastPoll = 0;
+  uint32_t lastPower = 0;
   for (;;) {
+    if (lastPower == 0 || millis() - lastPower > 1000) {
+      lastPower = millis();
+      const PowerSettings p = g_settings.power();
+      battery::poll(p.battery, millis());
+      // The setup screen stays bright: the QR code has to be scanned.
+      bridge::setDimming(wifi_mgr::apActive() ? 0 : p.dimSeconds(), p.dimLevel);
+    }
     xSemaphoreTake(g_lvglMu, portMAX_DELAY);
     uint32_t wait = lv_timer_handler();
     if (millis() - lastPoll > 250) {
@@ -109,6 +131,7 @@ void netTask(void*) {
     xSemaphoreTake(g_lvglMu, portMAX_DELAY);
     wifi_setup_screen::show(wifi_mgr::apSsid(), wifi_mgr::apPass());
     xSemaphoreGive(g_lvglMu);
+    g_firstScreen = true;
   }
 
   bool sta_services_up = false;
@@ -126,6 +149,7 @@ void netTask(void*) {
     xSemaphoreTake(g_lvglMu, portMAX_DELAY);
     lv_screen_load(list_screen::screen());
     xSemaphoreGive(g_lvglMu);
+    g_firstScreen = true;
     sta_services_up = true;
   };
 
@@ -334,8 +358,14 @@ void setup() {
 
   g_gfx.init();
   g_gfx.setRotation(1);   // landscape, USB ports on the viewer's right
+  g_gfx.setBrightness(0);
+  g_gfx.fillScreen(0xFFFF);
+  g_gfx.startWrite();
+  splash::draw(cfg::SCREEN_W, cfg::SCREEN_H, [](int x, int y, int w, uint16_t color) {
+    g_gfx.drawFastHLine(x, y, w, color);
+  });
+  g_gfx.endWrite();
   g_gfx.setBrightness(255);
-  g_gfx.fillScreen(0x0000);
 
   lv_init();
   bridge::init(&g_gfx);
