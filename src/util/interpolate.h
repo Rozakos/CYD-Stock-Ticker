@@ -3,6 +3,10 @@
 
 namespace util {
 
+// Longest input series. Sizes the static slope buffers, so keep it at what the
+// callers need (cfg::HISTORY_POINTS).
+inline constexpr size_t kMaxInterpolateIn = 32;
+
 // Monotone cubic Hermite (PCHIP / Fritsch-Carlson) interpolation. Computes
 // tangents at each input point such that the interpolating cubic is
 // monotonic between successive samples that are themselves monotonic — so

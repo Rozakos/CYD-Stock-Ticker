@@ -134,9 +134,10 @@ lv_color_t g_line_color  = lv_color_hex(0x4ade80);
 
 // Geometry handed to the area-fill draw callback. All chart-local
 // coordinates — the callback adds the chart's absolute (cx, cy) offset.
-int     g_fill_n          = 0;
-int32_t g_fill_x[CR_MAX_OUT];
-int32_t g_fill_y[CR_MAX_OUT];
+int     g_fill_n          = 0;    // points drawn, of g_fill_slots over the width
+int     g_fill_slots      = 0;
+int16_t g_fill_y[CR_MAX_OUT];
+int32_t g_fill_w          = 0;
 int32_t g_fill_bottom_y   = 0;
 // Regular open/close divider lines for the extended-hours 1D view, in
 // chart-local X. -1 = not drawn (any non-1D range, or a server that gave us
@@ -296,7 +297,7 @@ void chart_area_fill_cb(lv_event_t* e) {
   }
 
   if (g_fill_n < 2) return;
-  util::draw_polyline_fill(layer, g_fill_x, g_fill_y, g_fill_n,
+  util::draw_polyline_fill(layer, g_fill_y, g_fill_n, g_fill_w, g_fill_slots,
                            obj_coords.x1, obj_coords.y1,
                            g_fill_bottom_y, g_line_color, MARKER_OPA_TOP);
 }
@@ -588,10 +589,10 @@ void render_history(const History& h) {
   // Monotone cubic Hermite smooth (PCHIP) — kills the wiggles/overshoot
   // that uniform Catmull-Rom was producing on noisy daily close series.
   int n = (int)h.closes.size();
-  static float g_cr_buf[CR_MAX_OUT];
+  float smooth[CR_MAX_OUT];   // 584 bytes, only on tick()'s shallow stack
   int out_n = (n - 1) * CR_FACTOR + 1;   // n >= 2 guaranteed above
   if (out_n > CR_MAX_OUT) out_n = CR_MAX_OUT;
-  util::monotone_cubic_interpolate(h.closes.data(), n, g_cr_buf, out_n, CR_FACTOR);
+  util::monotone_cubic_interpolate(h.closes.data(), n, smooth, out_n, CR_FACTOR);
 
   float span = hi_snap - lo_snap;
   if (span <= 0.0f) span = 1.0f;
@@ -608,7 +609,6 @@ void render_history(const History& h) {
   //
   // Every other range fills the whole width: total_slots == active_n == out_n.
   bool   progressive = (h.range == "1d");
-  static float slot_val[CR_MAX_OUT];
   int    total_slots, active_n;
   time_t win_open = 0, win_close = 0;      // X-axis bounds
   time_t sess_open = 0, sess_close = 0;    // divider positions (0 = none)
@@ -647,47 +647,38 @@ void render_history(const History& h) {
     active_n    = (int)lroundf(frac * (total_slots - 1)) + 1;
     if (active_n < 2)           active_n = 2;
     if (active_n > total_slots) active_n = total_slots;
-
-    // Resample the smoothed elapsed curve (g_cr_buf[0..out_n-1]) into the
-    // first `active_n` slots by linear sampling — out_n is already dense, so
-    // a linear pass keeps the curve smooth.
-    for (int i = 0; i < active_n; ++i) {
-      float pos = (active_n > 1)
-                      ? (float)i / (float)(active_n - 1) * (float)(out_n - 1)
-                      : 0.0f;
-      int   i0  = (int)pos;
-      int   i1  = (i0 + 1 < out_n) ? i0 + 1 : i0;
-      float fr  = pos - (float)i0;
-      slot_val[i] = g_cr_buf[i0] * (1.0f - fr) + g_cr_buf[i1] * fr;
-    }
   } else {
     total_slots = out_n;
     active_n    = out_n;
-    for (int i = 0; i < out_n; ++i) slot_val[i] = g_cr_buf[i];
   }
 
+  // Feed the chart and precompute the rows for the area-fill callback
+  // (chart-local, no gutter offset: the chart obj itself is at (gutter, 0)
+  // inside the card). Only the active (elapsed) slots become polygon vertices,
+  // so the fill stops under the line's right end.
   lv_chart_set_point_count(g_chart, total_slots);
-  for (int i = 0; i < total_slots; ++i) {
-    if (i < active_n)
-      lv_chart_set_value_by_id(g_chart, g_ser, i,
-                               (lv_coord_t)(slot_val[i] * 100));
-    else
-      lv_chart_set_value_by_id(g_chart, g_ser, i, LV_CHART_POINT_NONE);
-  }
-
-  // Precompute pixel positions for the area-fill callback. Chart-local
-  // coords — no gutter offset, since the chart obj itself is at (gutter,
-  // 0) inside the card. Only the active (elapsed) slots become polygon
-  // vertices, so the fill stops under the line's right end.
-  g_fill_n = active_n;
+  g_fill_n        = active_n;
+  g_fill_slots    = total_slots;
+  g_fill_w        = plot_w;
   g_fill_bottom_y = plot_h;
-  for (int i = 0; i < active_n; ++i) {
-    g_fill_x[i] = (plot_w * i) / (total_slots - 1);
-    float ynorm = 1.0f - (slot_val[i] - lo_snap) / span;
-    int   y     = (int)lroundf(ynorm * plot_h);
+  for (int i = 0; i < total_slots; ++i) {
+    if (i >= active_n) {
+      lv_chart_set_value_by_id(g_chart, g_ser, i, LV_CHART_POINT_NONE);
+      continue;
+    }
+    // The curve has out_n points, 1D shows it in active_n slots. It is already
+    // dense, so sampling it linearly keeps it smooth. Elsewhere pos == i.
+    const float pos = (float)i * (float)(out_n - 1) / (float)(active_n - 1);
+    const int   i0  = (int)pos;
+    const int   i1  = (i0 + 1 < out_n) ? i0 + 1 : i0;
+    const float fr  = pos - (float)i0;
+    const float v   = smooth[i0] * (1.0f - fr) + smooth[i1] * fr;
+    lv_chart_set_value_by_id(g_chart, g_ser, i, (lv_coord_t)(v * 100));
+
+    int y = (int)lroundf((1.0f - (v - lo_snap) / span) * plot_h);
     if (y < 0)      y = 0;
     if (y > plot_h) y = plot_h;
-    g_fill_y[i] = y;
+    g_fill_y[i] = (int16_t)y;
   }
 
   // Divider positions, in the same chart-local X space as the fill. Mapped

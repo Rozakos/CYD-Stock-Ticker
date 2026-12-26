@@ -4,10 +4,8 @@
 
 namespace util {
 
-// Slope buffer sized for the worst-case input series (HISTORY_POINTS).
-// Static because the firmware budget is too tight to allocate this on
-// every render; callers are single-threaded behind g_lvglMu.
-static constexpr size_t kMaxN = 256;
+// Static, not on the stack: callers are single-threaded behind g_lvglMu.
+static constexpr size_t kMaxN = kMaxInterpolateIn;
 static float g_secant[kMaxN];   // d_i = y[i+1] - y[i]   (uniform x spacing, h=1)
 static float g_tangent[kMaxN];  // m_i — slope at each input knot
 

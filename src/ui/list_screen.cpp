@@ -91,11 +91,10 @@ struct Row {
   lv_obj_t* spark;
   // Sized for the PCHIP-smoothed output, not the raw close count.
   lv_point_precise_t spark_pts[SPARK_MAX_OUT];
-  // Snapshot of the spark points in int32 for the polygon-fill helper.
+  // Snapshot of the spark rows for the polygon-fill helper.
   // Kept in lock-step with spark_pts; the lv_line widget owns the curve
   // and we own the fill underneath.
-  int32_t    spark_xs[SPARK_MAX_OUT];
-  int32_t    spark_ys[SPARK_MAX_OUT];
+  int16_t    spark_ys[SPARK_MAX_OUT];
   int        spark_n     = 0;
   // Single source of truth for the row's accent colour. Both the lv_line
   // stroke and the area-fill draw event read this field, so they can't
@@ -139,8 +138,8 @@ void spark_fill_cb(lv_event_t* e) {
   // the inclusive lv_area_t expects. Colour comes from the row's
   // `accent` field — same value used for the lv_line stroke, so the
   // fill base colour cannot drift from the line colour.
-  util::draw_polyline_fill(layer, r.spark_xs, r.spark_ys, r.spark_n,
-                           coords.x1, coords.y1,
+  util::draw_polyline_fill(layer, r.spark_ys, r.spark_n, SPARK_W - 2, r.spark_n,
+                           coords.x1 + 1, coords.y1,
                            SPARK_H - 1, r.accent, LV_OPA_50);
 }
 
@@ -358,8 +357,7 @@ void update_spark(Row& r, const std::vector<float>& closes, bool up) {
     float y = 2.0f + (1.0f - (v - lo) / span) * (float)H;
     r.spark_pts[i].x = (lv_value_precise_t)x;
     r.spark_pts[i].y = (lv_value_precise_t)y;
-    r.spark_xs[i] = (int32_t)(x + 0.5f);
-    r.spark_ys[i] = (int32_t)(y + 0.5f);
+    r.spark_ys[i] = (int16_t)(y + 0.5f);
   }
   r.spark_n = out_n;
   // Both the stroke and the area-fill source their colour from r.accent —
