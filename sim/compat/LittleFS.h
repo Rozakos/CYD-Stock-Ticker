@@ -101,6 +101,16 @@ class LittleFSStub {
   }
   bool exists(const String& path) { return exists(path.c_str()); }
 
+  bool rename(const String& from, const char* to) {
+    std::error_code ec;
+    std::filesystem::rename(write_path(from.c_str()), write_path(to), ec);
+    return !ec;
+  }
+  bool remove(const String& path) {
+    std::error_code ec;
+    return std::filesystem::remove(write_path(path.c_str()), ec);
+  }
+
   File open(const String& path, const char* mode) { return open(path.c_str(), mode); }
   File open(const char* path, const char* mode) {
     bool writing = std::strchr(mode, 'w') != nullptr;

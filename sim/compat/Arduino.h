@@ -159,6 +159,16 @@ inline struct tm* localtime_r(const time_t* t, struct tm* out) {
 #  define IRAM_ATTR
 #endif
 
+// ---- ADC (battery sense) --------------------------------------------------
+// BATT_PIN_MV in the environment is what the sense pin "reads".
+#define ADC_11db 3
+class __FlashStringHelper;
+inline void analogSetPinAttenuation(int, int) {}
+inline uint32_t analogReadMilliVolts(int) {
+  const char* v = std::getenv("BATT_PIN_MV");
+  return v ? (uint32_t)std::atoi(v) : 0;
+}
+
 // ---- Serial stub ----------------------------------------------------------
 class SerialStub {
  public:
