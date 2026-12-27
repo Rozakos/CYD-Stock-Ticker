@@ -144,8 +144,11 @@ int main(int argc, char** argv) {
     }
   }
   const char* age = std::getenv("MOCK_AGE");
-  if (!std::getenv("MOCK_NODATA"))
-    store.setQuotes(quotes, std::time(nullptr) - (age ? std::atol(age) : 0));
+  store.setSymbols(settings.symbols());
+  if (!std::getenv("MOCK_NODATA")) {
+    for (const Quote& q : quotes) store.setQuote(q);
+    store.quotesDone(std::time(nullptr) - (age ? std::atol(age) : 0));
+  }
   if (const char* why = std::getenv("MOCK_PROBLEM")) store.setProblem(why);
   web_admin::begin(&settings, &store);
 

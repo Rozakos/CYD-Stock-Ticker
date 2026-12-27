@@ -28,7 +28,7 @@ class String {
   String(char c) : _s(1, c) {}
   String(int v)          { char b[16]; std::snprintf(b, sizeof b, "%d",   v); _s = b; }
   String(long v)         { char b[24]; std::snprintf(b, sizeof b, "%ld",  v); _s = b; }
-  String(unsigned v)     { char b[16]; std::snprintf(b, sizeof b, "%u",   v); _s = b; }
+  String(unsigned v, int base = 10) { char b[16]; std::snprintf(b, sizeof b, base == 16 ? "%x" : "%u", v); _s = b; }
   String(unsigned long v){ char b[24]; std::snprintf(b, sizeof b, "%lu",  v); _s = b; }
   String(float v, int decimals = 2) {
     char b[32]; std::snprintf(b, sizeof b, "%.*f", decimals, v); _s = b;
@@ -122,6 +122,7 @@ inline String operator+(const char* a, const String& b) { String r(a); r += b; r
 
 // ---- Time / scheduling ----------------------------------------------------
 uint32_t millis();
+void     sim_skip(uint32_t ms);   // for tests: puts the clock forward
 uint32_t micros();
 void     delay(uint32_t ms);
 void     delayMicroseconds(uint32_t us);
@@ -146,6 +147,7 @@ inline struct tm* localtime_r(const time_t* t, struct tm* out) {
 #  define HIGH 1
 #  define LOW  0
 #endif
+#define HEX 16
 #ifndef INPUT
 #  define INPUT  0
 #  define OUTPUT 1
@@ -186,9 +188,10 @@ extern SerialStub Serial;
 class EspStub {
  public:
   [[noreturn]] void restart() { std::_Exit(0); }
-  // Host has ample RAM; report a large heap so the runtime-logo decode and
-  // any heap-pressure guards behave as "plenty available" in the sim.
+  // Host has ample RAM; report a large heap so any heap-pressure guards behave
+  // as "plenty available" in the sim.
   uint32_t getFreeHeap() { return 4u * 1024u * 1024u; }
   uint32_t getMaxAllocHeap() { return 4u * 1024u * 1024u; }
+  uint32_t getMinFreeHeap() { return 4u * 1024u * 1024u; }
 };
 extern EspStub ESP;

@@ -8,13 +8,15 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
+
+#include "Arduino.h"
+#include "../src/util/fnv.h"
 
 namespace sim_bridge {
 
@@ -23,7 +25,6 @@ namespace {
 Mode               g_mode      = Mode::Headless;
 int                g_w         = 0;
 int                g_h         = 0;
-std::string        g_data_root;
 
 // Authoritative framebuffer (RGB565 — same layout LVGL hands us).
 std::vector<uint16_t> g_fb;
@@ -42,12 +43,7 @@ constexpr uint32_t LINES = 32;
 lv_color_t g_buf1[320 * LINES];
 lv_color_t g_buf2[320 * LINES];
 
-const auto kBoot = std::chrono::steady_clock::now();
-
-uint32_t tick_cb() {
-  using namespace std::chrono;
-  return (uint32_t)duration_cast<milliseconds>(steady_clock::now() - kBoot).count();
-}
+uint32_t tick_cb() { return millis(); }
 
 void flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* px) {
   const int32_t w = area->x2 - area->x1 + 1;
@@ -69,48 +65,6 @@ void mouse_cb(lv_indev_t*, lv_indev_data_t* data) {
   data->point.y = g_mouse_y;
 }
 
-// ---- LVGL FS driver: drive 'L' maps to <g_data_root>/<path> ---------------
-
-void* fs_open(lv_fs_drv_t*, const char* path, lv_fs_mode_t mode) {
-  if (mode != LV_FS_MODE_RD) return nullptr;
-  std::filesystem::path p = std::filesystem::path(g_data_root) /
-                            (path[0] == '/' ? path + 1 : path);
-  return std::fopen(p.string().c_str(), "rb");
-}
-lv_fs_res_t fs_close(lv_fs_drv_t*, void* fp) {
-  if (fp) std::fclose(reinterpret_cast<std::FILE*>(fp));
-  return LV_FS_RES_OK;
-}
-lv_fs_res_t fs_read(lv_fs_drv_t*, void* fp, void* buf, uint32_t n, uint32_t* br) {
-  *br = (uint32_t)std::fread(buf, 1, n, reinterpret_cast<std::FILE*>(fp));
-  return LV_FS_RES_OK;
-}
-lv_fs_res_t fs_seek(lv_fs_drv_t*, void* fp, uint32_t pos, lv_fs_whence_t whence) {
-  int w = SEEK_SET;
-  if (whence == LV_FS_SEEK_CUR) w = SEEK_CUR;
-  else if (whence == LV_FS_SEEK_END) w = SEEK_END;
-  std::fseek(reinterpret_cast<std::FILE*>(fp), pos, w);
-  return LV_FS_RES_OK;
-}
-lv_fs_res_t fs_tell(lv_fs_drv_t*, void* fp, uint32_t* pos) {
-  *pos = (uint32_t)std::ftell(reinterpret_cast<std::FILE*>(fp));
-  return LV_FS_RES_OK;
-}
-
-lv_fs_drv_t g_fs_drv;
-
-void init_fs_driver() {
-  lv_fs_drv_init(&g_fs_drv);
-  g_fs_drv.letter   = 'L';
-  g_fs_drv.cache_size = 0;
-  g_fs_drv.open_cb  = fs_open;
-  g_fs_drv.close_cb = fs_close;
-  g_fs_drv.read_cb  = fs_read;
-  g_fs_drv.seek_cb  = fs_seek;
-  g_fs_drv.tell_cb  = fs_tell;
-  lv_fs_drv_register(&g_fs_drv);
-}
-
 void init_sdl() {
 #ifndef SIM_HEADLESS
   if (SDL_Init(SDL_INIT_VIDEO) != 0) {
@@ -130,11 +84,10 @@ void init_sdl() {
 
 }  // namespace
 
-void init(Mode mode, int width, int height, const std::string& data_root) {
+void init(Mode mode, int width, int height) {
   g_mode      = mode;
   g_w         = width;
   g_h         = height;
-  g_data_root = data_root;
   g_fb.assign((size_t)width * height, 0);
 
   lv_init();
@@ -148,8 +101,6 @@ void init(Mode mode, int width, int height, const std::string& data_root) {
   lv_indev_t* mouse = lv_indev_create();
   lv_indev_set_type(mouse, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(mouse, mouse_cb);
-
-  init_fs_driver();
 
   if (mode == Mode::Window) init_sdl();
 }
@@ -180,23 +131,29 @@ bool tick() {
   return true;
 }
 
-void inject_click(int x, int y, int down_ms) {
+void touch(bool down, int x, int y) {
+  g_mouse_down = down;
   g_mouse_x = x;
   g_mouse_y = y;
-  g_mouse_down = true;
+}
+
+void inject_click(int x, int y, int down_ms) {
+  touch(true, x, y);
   // Pump a few timer-handler frames so LVGL sees the press, the click event
-  // propagates, and any modal dialogs open.
+  // propagates, and any question on top opens.
   int press_ticks = down_ms < 20 ? 1 : down_ms / 20;
   for (int i = 0; i < press_ticks + 1; ++i) {
     lv_timer_handler();
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
-  g_mouse_down = false;
+  touch(false, x, y);
   for (int i = 0; i < 4; ++i) {
     lv_timer_handler();
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
 }
+
+uint32_t checksum() { return util::fnv1a(g_fb.data(), g_fb.size() * sizeof(g_fb[0])); }
 
 bool dump_png(const std::string& path) {
   // Convert RGB565 -> RGB888 then write via stb_image_write.

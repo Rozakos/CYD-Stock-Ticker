@@ -6,5 +6,6 @@
 #define portMAX_DELAY  ((uint32_t)0xFFFFFFFF)
 #define pdMS_TO_TICKS(ms) (ms)
 
-inline void vTaskDelay(uint32_t /*ticks*/) {}
+void sim_skip(uint32_t ms);
+inline void vTaskDelay(uint32_t ms) { sim_skip(ms); }   // only the clock moves
 inline void vTaskDelete(void*) {}

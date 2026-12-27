@@ -1,0 +1,2 @@
+#pragma once
+#define MBEDTLS_ERR_X509_CERT_VERIFY_FAILED -0x2700

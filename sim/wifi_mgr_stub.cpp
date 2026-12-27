@@ -1,10 +1,14 @@
 // Sim stub for wifi_mgr — the device build uses the real one in
 // src/net/wifi_mgr.cpp (depends on Arduino-ESP32 WiFi.h, which we don't
-// have on host). The wifi setup screen only reads connection state, so a
-// fixed "AP active, IP 192.168.4.1" is enough to render the screen.
+// have on host). The setup screen only reads the connection state, which a test
+// can set through sim_wifi.
 
 #include "Arduino.h"
 #include "../src/net/wifi_mgr.h"
+
+namespace sim_wifi {
+wifi_mgr::StaStatus status = wifi_mgr::StaStatus::Idle;
+}
 
 namespace wifi_mgr {
 
@@ -15,8 +19,8 @@ void startApFallback() {}
 
 bool   connected() { return false; }
 bool   apActive()  { return true; }
-StaStatus   staStatus()      { return StaStatus::Idle; }
-const char* lastFailMessage() { return ""; }
+StaStatus   staStatus()      { return sim_wifi::status; }
+const char* lastFailMessage() { return "Wrong password"; }
 String ip()        { return String("192.168.4.1"); }
 String apSsid()    { return String("CYD-Setup-AB12"); }
 String apPass()    { return String(); }  // open AP

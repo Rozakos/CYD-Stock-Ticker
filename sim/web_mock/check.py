@@ -199,6 +199,10 @@ def run(work):
     check("own origin ok", post("/settings", {"refresh_s": "60", "api_key": ""},
                                 headers={"Origin": "http://" + HOST})[0] == 303)
 
+    health = json.loads(req("GET", "/api/health")[2])
+    check("health", health["fw"] == "1.2.0" and health["reset"] == "power on" and
+          health["heap"]["free"] > 0 and set(health["stack_left"]) == {"ui", "net", "async_tcp"})
+
     # Battery and screen.
     check("battery off by default", b"<span id=bat hidden>" in req("GET", "/settings")[2])
     check("state without battery", "battery" not in json.loads(req("GET", "/api/state")[2]))
@@ -243,6 +247,8 @@ def run(work):
     check("device-info open", info["fw"] == "1.2.0" and info["password"] is True)
     check("state open", req("GET", "/api/state")[0] == 200)
     check("settings GET open", req("GET", "/api/settings")[0] == 200)
+    check("health closed", req("GET", "/api/health")[0] == 401)
+    check("health with cookie", req("GET", "/api/health", headers={"Cookie": mine})[0] == 200)
 
     r = post("/login", {"password": "s3cret-pw"})
     other = r[1].get("set-cookie", "").split(";")[0]
