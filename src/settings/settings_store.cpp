@@ -4,7 +4,6 @@
 #include <LittleFS.h>
 
 #include "../config.h"
-#include "../display/fs_littlefs.h"
 
 namespace {
 
@@ -21,6 +20,17 @@ std::vector<String> split_csv(const String& s) {
     start = comma + 1;
   }
   return out;
+}
+
+// The entry of `symbol` in "AAPL,MSFT" or "AAPL=10,MSFT=2.5", or nullptr. The
+// UI asks for every stock once a second, so nothing is copied or split.
+const char* find_entry(const String& csv, const String& symbol) {
+  const size_t n = symbol.length();
+  for (const char* p = csv.c_str(); n && p; p = strchr(p, ',')) {
+    if (*p == ',') ++p;
+    if (!strncasecmp(p, symbol.c_str(), n) && (!p[n] || p[n] == ',' || p[n] == '=')) return p;
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -44,7 +54,6 @@ void SettingsStore::load(const char* seedKey,
     _wifiPass   = seedWifiPass ? seedWifiPass : "";
   };
 
-  fs_littlefs::Guard g;
   if (!LittleFS.exists(cfg::SETTINGS_PATH)) {
     defaults();
     needSave = true;
@@ -64,6 +73,12 @@ void SettingsStore::load(const char* seedKey,
       _sharesCsv     = doc["shares"]      | "";
       _wifiSsid      = doc["wifi_ssid"]   | (seedWifiSsid ? seedWifiSsid : "");
       _wifiPass      = doc["wifi_pass"]   | (seedWifiPass ? seedWifiPass : "");
+      // Added in 1.2.0; absent in older files, which keeps everything off.
+      _webPassword      = doc["web_pass"]  | "";
+      _power.battery    = doc["bat_on"]    | false;
+      _power.batteryCal = doc["bat_cal"]   | 1000;
+      _power.dimAfter   = doc["dim_s"]     | -1;
+      _power.dimLevel   = doc["dim_level"] | 10;
     }
   }
 
@@ -80,11 +95,15 @@ void SettingsStore::save() const {
   doc["shares"]     = _sharesCsv;
   doc["wifi_ssid"]  = _wifiSsid;
   doc["wifi_pass"]  = _wifiPass;
+  doc["web_pass"]   = _webPassword;
+  doc["bat_on"]     = _power.battery;
+  doc["bat_cal"]    = _power.batteryCal;
+  doc["dim_s"]      = _power.dimAfter;
+  doc["dim_level"]  = _power.dimLevel;
 
   // Write a new file and swap it in. Writing over the old one meant a power
   // cut at the wrong moment lost the Wi-Fi password, token and watchlist.
   // LittleFS renames atomically over an existing file.
-  fs_littlefs::Guard g;
   const String tmp = String(cfg::SETTINGS_PATH) + ".new";
   File f = LittleFS.open(tmp, "w");
   if (!f) {
@@ -121,22 +140,11 @@ std::vector<String> SettingsStore::symbols() const {
   return split_csv(csv);
 }
 
-std::vector<String> SettingsStore::favourites() const {
-  xSemaphoreTake(_mu, portMAX_DELAY);
-  String csv = _favouritesCsv;
-  xSemaphoreGive(_mu);
-  return split_csv(csv);
-}
-
 bool SettingsStore::isFavourite(const String& symbol) const {
-  String upper = symbol;
-  upper.trim();
-  upper.toUpperCase();
-  if (!upper.length()) return false;
-  for (const auto& f : favourites()) {
-    if (f == upper) return true;
-  }
-  return false;
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  const bool v = find_entry(_favouritesCsv, symbol) != nullptr;
+  xSemaphoreGive(_mu);
+  return v;
 }
 
 bool SettingsStore::toggleFavourite(const String& symbol) {
@@ -165,24 +173,12 @@ bool SettingsStore::toggleFavourite(const String& symbol) {
 }
 
 float SettingsStore::shares(const String& symbol) const {
-  String upper = symbol;
-  upper.trim();
-  upper.toUpperCase();
-  if (!upper.length()) return 0.0f;
-
   xSemaphoreTake(_mu, portMAX_DELAY);
-  String csv = _sharesCsv;
+  const char* entry = find_entry(_sharesCsv, symbol);
+  const char* value = entry ? entry + symbol.length() : "";
+  const float qty   = *value == '=' ? (float)atof(value + 1) : 0.0f;
   xSemaphoreGive(_mu);
-
-  for (const auto& tok : split_csv(csv)) {
-    int eq = tok.indexOf('=');
-    if (eq <= 0) continue;
-    if (tok.substring(0, eq) == upper) {
-      float qty = tok.substring(eq + 1).toFloat();
-      return qty > 0.0f ? qty : 0.0f;
-    }
-  }
-  return 0.0f;
+  return qty > 0.0f ? qty : 0.0f;
 }
 
 void SettingsStore::setShares(const String& symbol, float qty) {
@@ -232,6 +228,34 @@ void SettingsStore::setWifi(const String& ssid, const String& pass) {
   xSemaphoreGive(_mu);
 }
 
+PowerSettings SettingsStore::power() const {
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  PowerSettings v = _power;
+  xSemaphoreGive(_mu);
+  return v;
+}
+
+void SettingsStore::setPower(const PowerSettings& p) {
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  _power = p;
+  save();
+  xSemaphoreGive(_mu);
+}
+
+String SettingsStore::webPassword() const {
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  String v = _webPassword;
+  xSemaphoreGive(_mu);
+  return v;
+}
+
+void SettingsStore::setWebPassword(const String& record) {
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  _webPassword = record;
+  save();
+  xSemaphoreGive(_mu);
+}
+
 void SettingsStore::update(const String& apiKey,
                            uint32_t refreshSeconds,
                            const String& symbolsCsv) {
@@ -241,6 +265,7 @@ void SettingsStore::update(const String& apiKey,
                    ? cfg::MIN_REFRESH_SECONDS
                    : refreshSeconds;
   _symbolsCsv = symbolsCsv;
+  _revision = _revision + 1;
   save();
   xSemaphoreGive(_mu);
 }

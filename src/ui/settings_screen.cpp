@@ -2,188 +2,136 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
-#include <lvgl.h>
 
 #include "../config.h"
 #include "../settings/settings_store.h"
+#include "confirm.h"
+#include "draw.h"
 #include "list_screen.h"
-#include "styles.h"
 
 namespace {
 
 SettingsStore* g_settings = nullptr;
-bool g_active = false;
+lv_obj_t*      g_screen   = nullptr;   // exists only while it is shown
+lv_obj_t*      g_qr       = nullptr;
+int            g_pressed  = -1;
 
-lv_obj_t* g_scr     = nullptr;
-lv_obj_t* g_ssid    = nullptr;
-lv_obj_t* g_ip      = nullptr;
-lv_obj_t* g_rssi    = nullptr;
-lv_obj_t* g_refresh = nullptr;
-lv_obj_t* g_syms    = nullptr;
-lv_obj_t* g_key     = nullptr;
-lv_obj_t* g_url     = nullptr;
+constexpr int QR = 132;   // with its white border
+constexpr draw::Button BUTTONS[] = {{274, 6, 38, 34}, {156, 201, 156, 30}};
+constexpr int BACK = 0, REMOVE_PASSWORD = 1;
 
-void on_back(lv_event_t*) {
-  g_active = false;
-  lv_screen_load(list_screen::screen());
-}
+struct Values {
+  String wifi, signal, address, refresh;
+  bool   online = false, token = false, password = false;
 
-// Caption/value row laid out as: [caption muted, fixed width] [value]
-lv_obj_t* add_kv(lv_obj_t* parent, const char* caption) {
-  lv_obj_t* row = lv_obj_create(parent);
-  lv_obj_remove_style_all(row);
-  lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
-  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START,
-                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_set_style_pad_column(row, 8, 0);
-  lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(row, LV_OBJ_FLAG_EVENT_BUBBLE);
+  bool operator!=(const Values& o) const {
+    return wifi != o.wifi || signal != o.signal || address != o.address || refresh != o.refresh ||
+           online != o.online || token != o.token || password != o.password;
+  }
+};
+Values g_values;
 
-  lv_obj_t* cap = lv_label_create(row);
-  lv_obj_add_style(cap, &styles::muted, 0);
-  lv_obj_set_width(cap, 64);
-  lv_label_set_text(cap, caption);
-
-  lv_obj_t* val = lv_label_create(row);
-  lv_obj_add_style(val, &styles::price, 0);
-  lv_obj_set_flex_grow(val, 1);
-  lv_label_set_long_mode(val, LV_LABEL_LONG_DOT);
-  lv_label_set_text(val, "—");
-  return val;
-}
-
-void build_once() {
-  if (g_scr) return;
-  g_scr = lv_obj_create(nullptr);
-  lv_obj_set_style_bg_color(g_scr, styles::bg_color(), 0);
-  lv_obj_set_style_bg_opa(g_scr, LV_OPA_COVER, 0);
-  lv_obj_set_style_pad_all(g_scr, 8, 0);
-  // Flex column so header / cards / URL stack naturally without absolute
-  // positioning — prior layout overflowed when the symbols row wrapped.
-  lv_obj_set_flex_flow(g_scr, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_row(g_scr, 6, 0);
-  lv_obj_clear_flag(g_scr, LV_OBJ_FLAG_SCROLLABLE);
-  // No whole-screen tap-to-return — use the explicit back button below, the
-  // same as the stock detail screen.
-
-  // Header
-  lv_obj_t* header = lv_obj_create(g_scr);
-  lv_obj_remove_style_all(header);
-  lv_obj_set_size(header, LV_PCT(100), 24);
-  lv_obj_set_flex_flow(header, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN,
-                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(header, LV_OBJ_FLAG_EVENT_BUBBLE);
-
-  lv_obj_t* title = lv_label_create(header);
-  lv_obj_add_style(title, &styles::sym_small, 0);
-  lv_label_set_text(title, LV_SYMBOL_SETTINGS "  Settings");
-
-  // Real tappable back button (top-right), matching the detail screen.
-  lv_obj_t* back = lv_button_create(header);
-  lv_obj_remove_style_all(back);
-  lv_obj_set_size(back, 34, 22);
-  lv_obj_set_style_radius(back, 6, LV_PART_MAIN);
-  lv_obj_set_style_bg_color(back, lv_color_hex(0x2a3548), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(back, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_ext_click_area(back, 10);
-  lv_obj_add_event_cb(back, on_back, LV_EVENT_CLICKED, nullptr);
-  lv_obj_t* back_lbl = lv_label_create(back);
-  lv_label_set_text(back_lbl, LV_SYMBOL_LEFT);
-  lv_obj_set_style_text_color(back_lbl, lv_color_hex(0xe7eef7), LV_PART_MAIN);
-  lv_obj_center(back_lbl);
-
-  // Network card
-  lv_obj_t* net = lv_obj_create(g_scr);
-  lv_obj_remove_style_all(net);
-  lv_obj_add_style(net, &styles::card, 0);
-  lv_obj_set_size(net, LV_PCT(100), LV_SIZE_CONTENT);
-  lv_obj_set_flex_flow(net, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_row(net, 2, 0);
-  lv_obj_clear_flag(net, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(net, LV_OBJ_FLAG_EVENT_BUBBLE);
-
-  lv_obj_t* net_title = lv_label_create(net);
-  lv_obj_add_style(net_title, &styles::muted, 0);
-  lv_label_set_text(net_title, "NETWORK");
-
-  g_ssid = add_kv(net, "WiFi");
-  g_ip   = add_kv(net, "IP");
-  g_rssi = add_kv(net, "Signal");
-
-  // Data card
-  lv_obj_t* data = lv_obj_create(g_scr);
-  lv_obj_remove_style_all(data);
-  lv_obj_add_style(data, &styles::card, 0);
-  lv_obj_set_size(data, LV_PCT(100), LV_SIZE_CONTENT);
-  lv_obj_set_flex_flow(data, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_row(data, 2, 0);
-  lv_obj_clear_flag(data, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(data, LV_OBJ_FLAG_EVENT_BUBBLE);
-
-  lv_obj_t* data_title = lv_label_create(data);
-  lv_obj_add_style(data_title, &styles::muted, 0);
-  lv_label_set_text(data_title, "STOCK DATA");
-
-  g_refresh = add_kv(data, "Refresh");
-  g_syms    = add_kv(data, "Symbols");
-  g_key     = add_kv(data, "API key");
-
-  // Footer with web admin URL — sits naturally below the cards in flex flow.
-  g_url = lv_label_create(g_scr);
-  lv_obj_add_style(g_url, &styles::muted, 0);
-  lv_label_set_long_mode(g_url, LV_LABEL_LONG_DOT);
-  lv_obj_set_width(g_url, LV_PCT(100));
-  lv_label_set_text(g_url, "Configure at http://<ip>/");
-}
-
-// lv_label_set_text repaints even when the text is the same.
-void set_text(lv_obj_t* label, const char* text) {
-  if (strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
+Values load() {
+  Values v;
+  v.online = WiFi.status() == WL_CONNECTED;
+  if (v.online) {
+    const long dbm = WiFi.RSSI();
+    v.wifi    = WiFi.SSID();
+    v.signal  = String(dbm) + (dbm > -67 ? " dBm, good" : dbm > -78 ? " dBm, fair" : " dBm, weak");
+    v.address = "http://" + WiFi.localIP().toString() + "/";
+  }
+  v.refresh  = "every " + String(g_settings->refreshSeconds()) + " s";
+  v.token    = g_settings->apiKey().length() > 0;
+  v.password = g_settings->webPassword().length() > 0;
+  return v;
 }
 
 void refresh() {
-  bool up = WiFi.status() == WL_CONNECTED;
-  set_text(g_ssid, up ? WiFi.SSID().c_str() : "not connected");
-  lv_obj_set_style_text_color(
-      g_ssid, up ? styles::up_color() : styles::dn_color(), 0);
-
-  set_text(g_ip, up ? WiFi.localIP().toString().c_str() : "—");
-
-  char buf[64];
-  if (up) {
-    snprintf(buf, sizeof(buf), "%ld dBm", (long)WiFi.RSSI());
-  } else {
-    snprintf(buf, sizeof(buf), "—");
+  const Values next = load();
+  if (!(next != g_values)) return;
+  if (next.address != g_values.address && next.online) {
+    lv_qrcode_update(g_qr, next.address.c_str(), next.address.length());
   }
-  set_text(g_rssi, buf);
+  lv_obj_set_hidden(g_qr, !next.online);
+  g_values = next;
+  lv_obj_invalidate(g_screen);
+}
 
-  if (!g_settings) return;
-  snprintf(buf, sizeof(buf), "%lus", (unsigned long)g_settings->refreshSeconds());
-  set_text(g_refresh, buf);
+void paint_value(const draw::Canvas& c, int y, const char* name, const char* value,
+                 uint32_t color = draw::TEXT) {
+  draw::text(c, 12, y, 54, name, lv_font_montserrat_12, draw::MUTED);
+  draw::text(c, 66, y, 86, value, lv_font_montserrat_12, color);
+}
 
-  auto syms = g_settings->symbols();
-  String joined;
-  for (size_t i = 0; i < syms.size(); ++i) {
-    if (i) joined += ", ";
-    joined += syms[i];
-  }
-  if (joined.length() == 0) joined = "—";
-  set_text(g_syms, joined.c_str());
+void paint(const draw::Canvas& c) {
+  const Values& v = g_values;
+  draw::text(c, 12, 12, 200, "Settings", lv_font_montserrat_18, draw::TEXT);
+  draw::button(c, BUTTONS[BACK], LV_SYMBOL_LEFT, lv_font_montserrat_16, draw::BUTTON, draw::TEXT,
+               g_pressed == BACK);
 
-  bool has_key = g_settings->apiKey().length() > 0;
-  set_text(g_key, has_key ? "set" : "not set");
-  lv_obj_set_style_text_color(
-      g_key, has_key ? styles::up_color() : styles::dn_color(), 0);
-
-  if (up) {
-    snprintf(buf, sizeof(buf), "Configure at http://%s/",
-             WiFi.localIP().toString().c_str());
-    set_text(g_url, buf);
+  if (v.online) {
+    constexpr int X = 12 + QR + 12, W = cfg::SCREEN_W - 8 - X;
+    draw::text(c, X, 52, W, "To change them, scan", lv_font_montserrat_12, draw::MUTED);
+    draw::text(c, X, 67, W, "the code or open:", lv_font_montserrat_12, draw::MUTED);
+    draw::text(c, X, 85, W, v.address.c_str(),
+               draw::fitting_font(v.address.c_str(), W, lv_font_montserrat_16), draw::TEXT);
+    draw::text(c, X, 122, W, "WiFi", lv_font_montserrat_12, draw::MUTED);
+    draw::text(c, X, 137, W, v.wifi.c_str(),
+               draw::fitting_font(v.wifi.c_str(), W, lv_font_montserrat_16), draw::UP);
+    draw::text(c, X, 158, W, v.signal.c_str(), lv_font_montserrat_12, draw::MUTED);
   } else {
-    set_text(g_url, "Configure once connected.");
+    draw::text(c, 0, 92, cfg::SCREEN_W, "Not connected to WiFi", lv_font_montserrat_18, draw::DOWN,
+               LV_TEXT_ALIGN_CENTER);
+    draw::text(c, 0, 118, cfg::SCREEN_W, "The settings page needs the network.",
+               lv_font_montserrat_14, draw::MUTED, LV_TEXT_ALIGN_CENTER);
+  }
+
+  paint_value(c, 187, "Prices", v.refresh.c_str());
+  paint_value(c, 203, "Server", v.token ? "token saved" : "no token", v.token ? draw::TEXT : draw::DOWN);
+  paint_value(c, 219, "Version", cfg::FW_VERSION);
+  if (v.password) {
+    draw::button(c, BUTTONS[REMOVE_PASSWORD], "Remove password", lv_font_montserrat_14, draw::BUTTON,
+                 draw::TEXT, g_pressed == REMOVE_PASSWORD);
+  }
+}
+
+int touched_button(lv_event_t* e) {
+  return draw::button_at(e, BUTTONS, g_values.password ? 2 : 1);
+}
+
+// The way back in after a forgotten web password: it needs the device in hand.
+void remove_password() { g_settings->setWebPassword(""); }
+
+void on_event(lv_event_t* e) {
+  switch (lv_event_get_code(e)) {
+    case LV_EVENT_DRAW_MAIN:
+      paint(draw::Canvas(e));
+      break;
+    case LV_EVENT_PRESSED:
+      g_pressed = touched_button(e);
+      lv_obj_invalidate(g_screen);
+      break;
+    case LV_EVENT_RELEASED:
+    case LV_EVENT_PRESS_LOST:
+      g_pressed = -1;
+      lv_obj_invalidate(g_screen);
+      break;
+    case LV_EVENT_CLICKED: {
+      const int button = touched_button(e);
+      if (button == BACK) list_screen::show();
+      if (button == REMOVE_PASSWORD) {
+        confirm::ask("Remove password", "Anyone in this network can then open the web settings page.",
+                     "Remove", remove_password);
+      }
+      break;
+    }
+    case LV_EVENT_SCREEN_UNLOADED:
+      lv_obj_delete_async(g_screen);
+      g_screen = nullptr;
+      g_values = Values();
+      break;
+    default:
+      break;
   }
 }
 
@@ -191,23 +139,25 @@ void refresh() {
 
 namespace settings_screen {
 
-void init(SettingsStore* settings) { g_settings = settings; }
-
-void show() {
-  build_once();
+void show(SettingsStore* settings) {
+  if (g_screen) return;
+  g_settings = settings;
+  g_pressed  = -1;
+  g_screen   = draw::create(nullptr, draw::DARK, on_event);
+  g_qr       = lv_qrcode_create(g_screen);
+  lv_qrcode_set_size(g_qr, QR);
+  lv_qrcode_set_quiet_zone(g_qr, true);
+  lv_obj_set_pos(g_qr, 12, 46);
   refresh();
-  g_active = true;
-  lv_screen_load(g_scr);
+  lv_screen_load(g_screen);
 }
 
 void tick() {
-  if (!g_active) return;
+  if (!g_screen) return;
   static uint32_t last = 0;
   if (millis() - last < 1000) return;
   last = millis();
   refresh();
 }
-
-bool active() { return g_active; }
 
 }  // namespace settings_screen

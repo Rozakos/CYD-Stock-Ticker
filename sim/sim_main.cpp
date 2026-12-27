@@ -12,14 +12,15 @@
 #include "fake_data.h"
 
 #include "../src/config.h"
+#include "../src/net/icon_store.h"
 #include "../src/net/quote_store.h"
 #include "../src/net/web_admin_page.h"
+#include "../src/power/battery.h"
+#include "../src/ui/splash.h"
 #include "../src/settings/settings_store.h"
 #include "../src/ui/detail_screen.h"
 #include "../src/ui/list_screen.h"
-#include "../src/ui/logos.h"
 #include "../src/ui/settings_screen.h"
-#include "../src/ui/styles.h"
 #include "../src/ui/wifi_setup_screen.h"
 
 namespace {
@@ -30,11 +31,10 @@ struct Args {
   std::string      screen   = "list";  // list | detail | settings | wifi
   std::string      symbol   = "AAPL";
   int              warmup_ticks = 10;
-  std::string      data_root    = "../../data";  // host path to logos (from sim/build/)
+  std::string      icons;          // folder of <SYMBOL>.bin files, see fake_data.h
   std::string      click;          // "X,Y" — inject a tap after warmup
   std::string      longpress;       // "X,Y" — inject a long press (>~500 ms) after warmup
   std::string      web_settings_out;  // dump /settings HTML and exit
-  bool             intraday = false;   // override history with intraday data
 };
 
 Args parse(int argc, char** argv) {
@@ -51,21 +51,16 @@ Args parse(int argc, char** argv) {
     else if (eat("--out",    a.png_out)) {}
     else if (eat("--screen", a.screen)) {}
     else if (eat("--symbol", a.symbol)) {}
-    else if (eat("--data",   a.data_root)) {}
+    else if (eat("--icons",  a.icons)) {}
     else if (eat("--click",  a.click)) {}
     else if (eat("--longpress", a.longpress)) {}
     else if (eat("--web-settings", a.web_settings_out)) {}
-    else if (s == "--intraday") a.intraday = true;
     else {
       std::string ticks_val;
       if (eat("--ticks", ticks_val)) {
         a.warmup_ticks = std::atoi(ticks_val.c_str());
       }
     }
-  }
-  // If user asked for PNG but didn't pick a mode explicitly, prefer headless.
-  if (!a.png_out.empty() && a.mode == sim_bridge::Mode::Window) {
-    // leave as Window so user gets both — they can pass --headless to skip the window.
   }
   return a;
 }
@@ -82,11 +77,12 @@ struct HtmlFileWriter {
   }
 };
 
-void tick_active_screen() {
-  if      (detail_screen::active())     detail_screen::tick();
-  else if (settings_screen::active())   settings_screen::tick();
-  else if (wifi_setup_screen::active()) wifi_setup_screen::tick();
-  else                                  list_screen::tick();
+// What uiTask does four times a second; each screen knows whether it is up.
+void tick_screens() {
+  list_screen::tick();
+  detail_screen::tick();
+  settings_screen::tick();
+  wifi_setup_screen::tick();
 }
 
 void service_sim_history(QuoteStore& store) {
@@ -103,7 +99,6 @@ int main(int argc, char** argv) {
   Args args = parse(argc, argv);
 
   if (!args.web_settings_out.empty()) {
-    LittleFS.read_overlay = args.data_root;
     LittleFS.begin();
 
     SettingsStore settings;
@@ -116,16 +111,21 @@ int main(int argc, char** argv) {
     }
 
     HtmlFileWriter writer{fp};
-    web_admin_page::write_settings_page(writer, settings);
+    web_admin_page::PageModel model;
+    web_admin_page::load_model(model, settings);
+    web_admin_page::write_settings_page(writer, model);
     std::fclose(fp);
     std::fprintf(stderr, "wrote %s\n", args.web_settings_out.c_str());
     return 0;
   }
 
-  sim_bridge::init(args.mode, cfg::SCREEN_W, cfg::SCREEN_H, args.data_root);
+  sim_bridge::init(args.mode, cfg::SCREEN_W, cfg::SCREEN_H);
 
-  // Let LittleFS find the project's logo PNGs as a read-only overlay.
-  LittleFS.read_overlay = args.data_root;
+  if (args.screen == "splash") {
+    for (int y = 0; y < cfg::SCREEN_H; ++y) sim_bridge::fill_run(0, y, cfg::SCREEN_W, 0xFFFF);
+    splash::draw(cfg::SCREEN_W, cfg::SCREEN_H, sim_bridge::fill_run);
+    return sim_bridge::dump_png(args.png_out) ? 0 : 1;
+  }
 
   QuoteStore    store;
   SettingsStore settings;
@@ -133,7 +133,6 @@ int main(int argc, char** argv) {
   settings.begin("");  // empty seed key; sim doesn't fetch.
 
   fake_data::seed(store);
-  if (args.intraday) fake_data::seed_intraday(store, args.symbol.c_str());
 
   // Seed a couple of holdings (once — the sim FS may persist) so the
   // status bar's portfolio total + day P/L readout can be previewed.
@@ -142,24 +141,23 @@ int main(int argc, char** argv) {
     settings.setShares("NVDA", 2.0f);
   }
 
-  styles::init();
-  logos::prepareRuntimeDecoder();
-  // Mirror the firmware's boot flow: decode cached logo PNGs up front.
-  // On the host this is a no-op unless the --data overlay carries
-  // logos/<SYMBOL>.png files, but it keeps the prewarm/prune code paths
-  // exercised off-device.
-  logos::prewarmRuntimeCache(settings.symbols());
-  settings_screen::init(&settings);
-  list_screen::build(&store, &settings);
-  logos::releaseRuntimeDecoder();
+  // BATT_PIN_MV=1930 in the environment turns the battery readout on.
+  PowerSettings power = settings.power();
+  power.battery = std::getenv("BATT_PIN_MV") != nullptr;
+  settings.setPower(power);
+  battery::poll(power.battery, millis());
+
+  icon_store::begin(nullptr);
+  if (!args.icons.empty()) fake_data::seed_icons(args.icons.c_str(), {"AAPL", "MSFT", "NVDA", "TSLA", "GOOG"});
+  list_screen::init(&store, &settings);
 
   // Pick which screen to land on.
   if (args.screen == "list") {
-    lv_screen_load(list_screen::screen());
+    list_screen::show();
   } else if (args.screen == "detail") {
     detail_screen::show(&store, String(args.symbol.c_str()));
   } else if (args.screen == "settings") {
-    settings_screen::show();
+    settings_screen::show(&settings);
   } else if (args.screen == "wifi") {
     wifi_setup_screen::show(String("CYD-Setup-AB12"), String());
   } else {
@@ -171,7 +169,7 @@ int main(int argc, char** argv) {
   // we either snapshot or hand control to the event loop.
   for (int i = 0; i < args.warmup_ticks; ++i) {
     service_sim_history(store);
-    tick_active_screen();
+    tick_screens();
     if (!sim_bridge::tick()) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
@@ -188,15 +186,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[sim] inject %s at %d,%d (hold=%d ms)\n",
                  label, cx, cy, hold_ms);
     sim_bridge::inject_click(cx, cy, hold_ms);
-    // Give the post-click chain time to settle (LVGL dispatch -> history
-    // request -> service_sim_history -> render) instead of screenshotting
-    // mid-flight. NOTE: a range-button click still only reaches the spinner —
-    // the re-fetch its result depends on is not being answered in headless
-    // mode, so range switching remains unverifiable here. Unrelated to the
-    // tick count; more passes do not help.
+    // Give what the click started time to settle: LVGL dispatch, the history
+    // request, its answer, the drawing.
     for (int i = 0; i < 40; ++i) {
       service_sim_history(store);
-      tick_active_screen();
+      tick_screens();
       sim_bridge::tick();
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -219,12 +213,8 @@ int main(int argc, char** argv) {
     using clock = std::chrono::steady_clock;
     auto next = clock::now();
     while (sim_bridge::tick()) {
-      // Only tick the active screen — list_screen::tick segfaults inside
-      // its row-rebuild path when the list isn't currently loaded
-      // (sim/README.md "Known issues"). The warmup loop above already
-      // gates this; the main loop has to as well.
       service_sim_history(store);
-      tick_active_screen();
+      tick_screens();
       next += std::chrono::milliseconds(16);
       std::this_thread::sleep_until(next);
     }

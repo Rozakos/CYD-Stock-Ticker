@@ -1,10 +1,19 @@
 #pragma once
+
+#include <Arduino.h>
+
+#include <vector>
+
 class QuoteStore;
+
 namespace fake_data {
+
 void seed(QuoteStore& store);
-void seed_intraday(QuoteStore& store, const char* symbol);
-// `gen` is the HistoryRequest generation being answered — the detail screen
-// only renders a result whose gen matches its latest request.
+// Answers a HistoryRequest with made-up prices.
 void seed_range_history(QuoteStore& store, const char* symbol, const char* range,
-                        unsigned gen = 0);
-}
+                        unsigned gen);
+// Stores <SYMBOL>.bin of a folder as the icons of these stocks. Get one with
+//   curl -H "Authorization: Bearer $KEY" "$API/logo/AAPL?size=36&format=rgb565a8" -o AAPL.bin
+void seed_icons(const char* folder, const std::vector<String>& symbols);
+
+}  // namespace fake_data

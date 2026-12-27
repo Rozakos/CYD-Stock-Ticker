@@ -4,32 +4,69 @@
 #include <ArduinoJson.h>
 #include <AsyncJson.h>
 #include <ESPAsyncWebServer.h>
+#include <WiFi.h>
+#include <esp_random.h>
+#include <esp_system.h>
+#include <freertos/task.h>
 #include <math.h>
 
+#include <memory>
+
 #include "../config.h"
+#include "../power/battery.h"
 #include "../settings/settings_store.h"
+#include "../ui/brand_data.h"
+#include "../util/battery_math.h"
+#include "../util/price_text.h"
+#include "../util/web_auth.h"
+#include "../util/web_checks.h"
 #include "device_identity.h"
 #include "quote_store.h"
 #include "web_admin_page.h"
 
 namespace {
 
+using web_admin_page::PageModel;
+using webcheck::kMaxSymbols;
+
+constexpr const char* kCookie = "cyd_s";
+
 AsyncWebServer  g_server(80);
 SettingsStore*  g_settings = nullptr;
 QuoteStore*     g_quotes   = nullptr;
+// Both are only touched from the server's task.
+webauth::Sessions g_sessions;
+webauth::Lockout  g_lockout;
 
-// Upper bound for the JSON settings API. Keeps a single request (and the
-// batch quote fetch it implies) small on this heap-tight board.
-constexpr size_t kMaxApiSymbols = 16;
+// The last removed stock, for Undo. One slot; gone after a restart.
+struct Removed {
+  String symbol;
+  size_t index = 0;
+  size_t size  = 0;   // list length before it was removed
+} g_removed;
 
-// Same character set the quote API accepts: A-Z 0-9 . - ^ (e.g. BRK.B, BTC-USD, ^GSPC).
-bool valid_symbol(const String& s) {
-  if (s.length() == 0 || s.length() > 12) return false;
-  for (size_t i = 0; i < s.length(); ++i) {
-    char c = s[i];
-    if (!(isalnum((unsigned char)c) || c == '.' || c == '-' || c == '^')) return false;
-  }
-  return true;
+String header_value(AsyncWebServerRequest* req, const char* name) {
+  return req->hasHeader(name) ? req->getHeader(name)->value() : String();
+}
+
+String form_value(AsyncWebServerRequest* req, const char* name) {
+  return req->hasParam(name, true) ? req->getParam(name, true)->value() : String();
+}
+
+bool same_site(AsyncWebServerRequest* req) {
+  return webcheck::change_allowed(header_value(req, "Origin").c_str(), req->host().c_str(),
+                                  header_value(req, "Sec-Fetch-Site").c_str());
+}
+
+bool session_token(AsyncWebServerRequest* req, char (&out)[webauth::kTokenChars + 1]) {
+  return webcheck::cookie_value(header_value(req, "Cookie").c_str(), kCookie, out, sizeof(out));
+}
+
+// True when no password is set, or this browser has logged in.
+bool logged_in(AsyncWebServerRequest* req) {
+  if (g_settings->webPassword().length() == 0) return true;
+  char token[webauth::kTokenChars + 1];
+  return session_token(req, token) && g_sessions.contains(token);
 }
 
 void send_json(AsyncWebServerRequest* req, int code, JsonDocument& doc) {
@@ -54,9 +91,53 @@ const char* session_name(Session s) {
   }
 }
 
-void redirect_to_settings(AsyncWebServerRequest* req) {
+const char* reset_name() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "power on";
+    case ESP_RST_SW:       return "restart";
+    case ESP_RST_PANIC:    return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "watchdog";
+    case ESP_RST_BROWNOUT: return "low voltage";
+    default:               return "other";
+  }
+}
+
+// Back to the page after a form, with a message code (and symbol) to show.
+void redirect(AsyncWebServerRequest* req, const char* message = nullptr,
+              const String& symbol = String(), const char* cookie = nullptr) {
+  String to = "/settings";
+  if (message) {
+    to += "?m=";
+    to += message;
+    // Only checked symbols get here: nothing needs escaping apart from ^.
+    String safe;
+    for (size_t i = 0; i < symbol.length(); ++i) {
+      if (symbol[i] == '^') safe += "%5E";
+      else safe += symbol[i];
+    }
+    if (safe.length()) {
+      to += "&s=";
+      to += safe;
+    }
+    // Come back to the place on the page where it happened.
+    if (const auto* m = web_admin_page::find_message(message)) {
+      if (m->where == 'a' || (m->where == 'r' && !safe.length())) to += "#add";
+      else if (m->where == 'r') { to += "#s-"; to += safe; }
+      else if (m->where == 'u') to += "#undo";
+      else if (m->where == 'd') to += "#data";
+      else if (m->where == 'p') to += "#power";
+      else                      to += "#pw";
+    }
+  }
   AsyncWebServerResponse* response = req->beginResponse(303, "text/plain", "");
-  response->addHeader("Location", "/settings");
+  response->addHeader("Location", to.c_str());
+  if (cookie) {
+    String c = String(kCookie) + "=" + cookie + "; Path=/; HttpOnly; SameSite=Strict";
+    if (!*cookie) c += "; Max-Age=0";
+    response->addHeader("Set-Cookie", c.c_str());
+  }
   req->send(response);
 }
 
@@ -66,30 +147,26 @@ void save_symbols(const std::vector<String>& syms) {
                      web_admin_page::symbols_csv(syms));
 }
 
-// Feeds the settings page into AsyncTCP's own chunk buffer, so rendering it
-// needs no large contiguous allocation at all.
+// Feeds a page into AsyncTCP's own chunk buffer, so rendering it needs no
+// large contiguous allocation at all.
 //
-// This replaces a single pre-sized 10 KB response buffer guarded by a 12 KB
-// max-alloc floor. That floor was unmeetable in practice: once the list rows
-// and logo cache are resident the largest free block idles ~13-17 KB and dips
-// to ~9 KB after a few stock taps, so the page 503'd ("busy — refresh in a
-// moment") and, worse, tried to buy room by dropping the persistent TLS
-// session. That drop is a gamble — the handshake needs ~33-35 KB contiguous
-// to come back, which mid-run is usually just out of reach, and when it loses
-// quotes and history die until the dead-fetch watchdog reboots the device.
-// Chunking removes the need for the buffer, the floor and the gamble at once.
+// Do not go back to building it in one piece: that needs ~30 KB in one block,
+// which is what a TLS reconnect needs too. Never drop the TLS session to make
+// room either: when the reconnect then fails, prices stay dead until the
+// watchdog restarts the board.
 //
-// write_settings_page is a linear writer, not resumable, so each chunk re-runs
-// it from the top and discards the bytes already sent. That is O(n^2) in page
-// size — but the page is ~9 KB against ~1.4 KB chunks, so it is roughly seven
-// re-renders of string literals on a 240 MHz core, and it costs zero heap.
+// The page writers are linear, not resumable, so each chunk re-runs one from
+// the top and discards the bytes already sent. That is O(n^2) in page size —
+// but it is a handful of re-renders of string literals on a 240 MHz core, and
+// it costs no heap. The content comes from a PageModel copied once per request,
+// so a change made between two chunks cannot garble the page.
 class ChunkWriter {
  public:
   ChunkWriter(uint8_t* out, size_t cap, size_t skip)
       : out_(out), cap_(cap), skip_(skip) {}
 
-  // The three shapes write_settings_page actually uses. On ESP32 flash is
-  // memory-mapped, so PROGMEM literals and F() strings are plain reads.
+  // The three shapes the page writers use. On ESP32 flash is memory-mapped,
+  // so PROGMEM literals and F() strings are plain reads.
   void print(const char* s)                { write(s, strlen(s)); }
   void print(const String& s)              { write(s.c_str(), s.length()); }
   void print(const __FlashStringHelper* s) {
@@ -123,18 +200,146 @@ class ChunkWriter {
   size_t   seen_     = 0;   // bytes the page writer has generated so far
 };
 
-void send_settings_page(AsyncWebServerRequest* req) {
+void send_page(AsyncWebServerRequest* req, bool login, const char* message = nullptr) {
+  auto model = std::make_shared<PageModel>();
+  if (!login) {
+    web_admin_page::load_model(*model, *g_settings);
+    if (model->power.battery) {
+      const battery::State b = battery::state(model->power.batteryCal);
+      model->batteryValid   = b.valid;
+      model->batteryLow     = b.low;
+      model->batteryPercent = b.percent;
+      model->batteryMv      = b.mv;
+    }
+  }
+  // Only fixed codes and checked symbols from the address reach the page.
+  if (message) {
+    model->message = message;
+  } else if (req->hasParam("m")) {
+    model->message = req->getParam("m")->value();
+    const String s = req->hasParam("s") ? req->getParam("s")->value() : String();
+    if (webcheck::valid_symbol(s.c_str())) model->messageSymbol = s;
+    if (model->messageSymbol.length() && model->messageSymbol == g_removed.symbol) {
+      model->undoIndex = (int)g_removed.index;
+    }
+  }
   // `index` is how much of the body has already gone out, which is exactly
   // the offset this chunk starts at. Returning 0 ends the response, which
   // happens naturally once the cursor runs past the end of the page.
-  req->send(req->beginChunkedResponse(
-      "text/html",
-      [](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
+  AsyncWebServerResponse* response = req->beginChunkedResponse(
+      "text/html; charset=utf-8",
+      [model, login](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
         if (!buffer || maxLen == 0) return RESPONSE_TRY_AGAIN;
         ChunkWriter w(buffer, maxLen, index);
-        web_admin_page::write_settings_page(w, *g_settings);
+        if (login) web_admin_page::write_login_page(w, *model);
+        else       web_admin_page::write_settings_page(w, *model);
         return w.produced();
-      }));
+      });
+  if (login) response->setCode(401);
+  response->addHeader("Cache-Control", "no-store");
+  response->addHeader("X-Frame-Options", "DENY");   // no clickjacking
+  req->send(response);
+}
+
+// Sent straight from flash, cached by the browser for good (?v= in the URL).
+void send_image(AsyncWebServerRequest* req, const uint8_t* data, size_t len) {
+  AsyncWebServerResponse* response = req->beginResponse(200, "image/png", data, len);
+  response->addHeader("Cache-Control", "public, max-age=31536000, immutable");
+  req->send(response);
+}
+
+// Guard of every form post. False means the answer has been sent.
+bool may_change(AsyncWebServerRequest* req) {
+  if (!same_site(req)) {
+    req->send(403, "text/plain", "Refused: open the ticker's own page and try again.");
+    return false;
+  }
+  if (!logged_in(req)) {
+    redirect(req);   // shows the login page
+    return false;
+  }
+  return true;
+}
+
+void new_session(char (&token)[webauth::kTokenChars + 1]) {
+  uint8_t random[webauth::kTokenBytes];
+  esp_fill_random(random, sizeof(random));
+  g_sessions.add(random, token);
+}
+
+// Checks a typed password against the stored record, counting wrong tries.
+// Returns nullptr, or the message code to show.
+const char* check_password(const String& record, const String& typed) {
+  if (g_lockout.locked(millis())) return "locked";
+  if (!webauth::verify(record.c_str(), typed.c_str())) {
+    g_lockout.failed(millis());
+    return "pwwrong";
+  }
+  g_lockout.succeeded();
+  return nullptr;
+}
+
+void handle_password(AsyncWebServerRequest* req) {
+  if (!may_change(req)) return;
+  const String record = g_settings->webPassword();
+  if (record.length()) {
+    if (const char* error = check_password(record, form_value(req, "current"))) {
+      redirect(req, error);
+      return;
+    }
+  }
+  if (form_value(req, "action") == "remove") {
+    g_sessions.clear();
+    g_settings->setWebPassword("");
+    redirect(req, "pwremoved", String(), "");
+    return;
+  }
+  const String next = form_value(req, "new");
+  if (!webauth::password_length_ok(next.c_str())) { redirect(req, "pwshort"); return; }
+  if (next != form_value(req, "repeat"))          { redirect(req, "pwmatch"); return; }
+
+  uint8_t salt[webauth::kSaltBytes];
+  esp_fill_random(salt, sizeof(salt));
+  char fresh[webauth::kRecordSize];
+  webauth::make_record(next.c_str(), salt, fresh);
+  g_settings->setWebPassword(fresh);
+  // Everyone else has to log in again; this browser stays in.
+  g_sessions.clear();
+  char token[webauth::kTokenChars + 1];
+  new_session(token);
+  redirect(req, "pwset", String(), token);
+}
+
+void handle_power(AsyncWebServerRequest* req) {
+  if (!may_change(req)) return;
+  PowerSettings p = g_settings->power();
+  const bool was_on = p.battery;
+  p.battery = req->hasParam("bat", true);
+
+  const String after = form_value(req, "dim_s");
+  const String level = form_value(req, "dim_level");
+  long a = p.dimAfter, l = p.dimLevel;
+  if ((after.length() && !webcheck::parse_refresh(after.c_str(), -1, 3600, a)) ||
+      (level.length() && !webcheck::parse_refresh(level.c_str(), 0, 100, l))) {
+    redirect(req, "badpower");
+    return;
+  }
+  p.dimAfter = (int)a;
+  p.dimLevel = (int)l;
+
+  const char* message = "powersaved";
+  String volts = form_value(req, "cal_v");
+  volts.trim();
+  if (volts.length()) {
+    float v = 0;
+    const int raw = was_on ? battery::raw_mv() : 0;
+    if (!webcheck::parse_decimal(volts.c_str(), v)) message = "calbad";
+    else if (v == 0.0f)                             p.batteryCal = 1000;
+    else if (raw == 0)                              message = "calnone";
+    else if (!batt::calibration(v, raw, p.batteryCal)) message = "calbad";
+  }
+  g_settings->setPower(p);
+  redirect(req, message);
 }
 
 }  // namespace
@@ -146,72 +351,145 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
   g_quotes   = quotes;
 
   g_server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
-    redirect_to_settings(req);
+    redirect(req);
   });
 
   g_server.on("/settings", HTTP_GET, [](AsyncWebServerRequest* req) {
-    send_settings_page(req);
+    send_page(req, !logged_in(req));
   });
 
+  g_server.on("/logo.png", HTTP_GET, [](AsyncWebServerRequest* req) {
+    send_image(req, brand::LOGO_PNG, brand::LOGO_PNG_LEN);
+  });
+  g_server.on("/favicon.png", HTTP_GET, [](AsyncWebServerRequest* req) {
+    send_image(req, brand::FAVICON_PNG, brand::FAVICON_PNG_LEN);
+  });
+
+  g_server.on("/login", HTTP_POST, [](AsyncWebServerRequest* req) {
+    if (!same_site(req)) {
+      req->send(403, "text/plain", "Refused: open the ticker's own page and try again.");
+      return;
+    }
+    const String record = g_settings->webPassword();
+    if (record.length() == 0) { redirect(req); return; }
+    if (const char* error = check_password(record, form_value(req, "password"))) {
+      send_page(req, true, error);
+      return;
+    }
+    char token[webauth::kTokenChars + 1];
+    new_session(token);
+    redirect(req, nullptr, String(), token);
+  });
+
+  g_server.on("/logout", HTTP_POST, [](AsyncWebServerRequest* req) {
+    if (!may_change(req)) return;
+    char token[webauth::kTokenChars + 1];
+    if (session_token(req, token)) g_sessions.remove(token);
+    redirect(req, nullptr, String(), "");
+  });
+
+  g_server.on("/password", HTTP_POST, handle_password);
+  g_server.on("/power", HTTP_POST, handle_power);
+
   g_server.on("/settings", HTTP_POST, [](AsyncWebServerRequest* req) {
-    String api  = req->hasParam("api_key", true)   ? req->getParam("api_key", true)->value()   : "";
-    String ref  = req->hasParam("refresh_s", true) ? req->getParam("refresh_s", true)->value() : String(cfg::DEFAULT_REFRESH_SECONDS);
+    if (!may_change(req)) return;
+    String api = form_value(req, "api_key");
     api.trim();
     // The page never shows the token, so a blank field means "unchanged".
     if (api.length() == 0) api = g_settings->apiKey();
     else if (api == "-")   api = "";
-    long refresh = ref.toInt();
-    if (refresh < (long)cfg::MIN_REFRESH_SECONDS || refresh > 3600) {
-      send_error(req, 400, "refresh_s must be 15..3600");
+    long refresh = 0;
+    if (!webcheck::parse_refresh(form_value(req, "refresh_s").c_str(),
+                                 cfg::MIN_REFRESH_SECONDS, 3600, refresh)) {
+      redirect(req, "badrefresh");
       return;
     }
     g_settings->update(api, (uint32_t)refresh, web_admin_page::symbols_csv(*g_settings));
-    redirect_to_settings(req);
+    redirect(req, "saved");
   });
 
   g_server.on("/add", HTTP_POST, [](AsyncWebServerRequest* req) {
-    String sym = req->hasParam("symbol", true) ? req->getParam("symbol", true)->value() : "";
+    if (!may_change(req)) return;
+    String sym = form_value(req, "symbol");
     sym.trim();
     sym.toUpperCase();
-    if (valid_symbol(sym)) {
-      auto syms = g_settings->symbols();
-      bool exists = false;
-      for (const auto& existing : syms) {
-        if (existing == sym) {
-          exists = true;
-          break;
-        }
-      }
-      if (!exists) {
-        syms.push_back(sym);
-        save_symbols(syms);
-      }
+    if (!webcheck::valid_symbol(sym.c_str())) { redirect(req, "badsym"); return; }
+    auto syms = g_settings->symbols();
+    for (const auto& existing : syms) {
+      if (existing == sym) { redirect(req, "dup", sym); return; }
     }
-    redirect_to_settings(req);
+    if (syms.size() >= kMaxSymbols) { redirect(req, "full"); return; }
+    syms.push_back(sym);
+    save_symbols(syms);
+    redirect(req, "added", sym);
   });
 
   g_server.on("/shares", HTTP_POST, [](AsyncWebServerRequest* req) {
-    String sym = req->hasParam("symbol", true) ? req->getParam("symbol", true)->value() : "";
-    String qty = req->hasParam("qty", true)    ? req->getParam("qty", true)->value()    : "";
+    if (!may_change(req)) return;
+    String sym = form_value(req, "symbol");
+    String qty = form_value(req, "qty");
     sym.trim();
-    if (sym.length() > 0 && sym.length() <= 12) {
-      g_settings->setShares(sym, qty.toFloat());   // <= 0 clears the holding
+    qty.trim();
+    float value = 0.0f;   // empty or 0 clears the holding
+    if (!webcheck::valid_symbol(sym.c_str())) { redirect(req, "badsym"); return; }
+    if (qty.length() && !webcheck::parse_decimal(qty.c_str(), value)) {
+      redirect(req, "badqty", sym);
+      return;
     }
-    redirect_to_settings(req);
+    g_settings->setShares(sym, value);
+    redirect(req, "shares", sym);
+  });
+
+  // By symbol, not by position: the list may have been reordered since the
+  // page was drawn. Holdings are keyed by symbol and stay as they are.
+  g_server.on("/move", HTTP_POST, [](AsyncWebServerRequest* req) {
+    if (!may_change(req)) return;
+    const String sym = form_value(req, "symbol");
+    auto syms = g_settings->symbols();
+    if (webcheck::move_item(syms, sym, form_value(req, "dir") == "up" ? -1 : 1)) {
+      save_symbols(syms);
+    }
+    redirect(req, "moved", webcheck::valid_symbol(sym.c_str()) ? sym : String());
   });
 
   g_server.on("/delete", HTTP_POST, [](AsyncWebServerRequest* req) {
-    int idx = req->hasParam("i", true) ? req->getParam("i", true)->value().toInt() : -1;
+    if (!may_change(req)) return;
+    const String sym = form_value(req, "symbol");
     auto syms = g_settings->symbols();
-    if (idx >= 0 && (size_t)idx < syms.size()) {
-      syms.erase(syms.begin() + idx);
+    for (size_t i = 0; i < syms.size(); ++i) {
+      if (syms[i] != sym) continue;
+      g_removed.symbol = sym;
+      g_removed.index  = i;
+      g_removed.size   = syms.size();
+      syms.erase(syms.begin() + i);
       save_symbols(syms);
+      redirect(req, "removed", webcheck::valid_symbol(sym.c_str()) ? sym : String());
+      return;
     }
-    redirect_to_settings(req);
+    redirect(req);
+  });
+
+  // Puts the last removed stock back in its place. Its shares were never
+  // dropped (they are stored by symbol).
+  g_server.on("/undo", HTTP_POST, [](AsyncWebServerRequest* req) {
+    if (!may_change(req)) return;
+    const String sym = g_removed.symbol;
+    auto syms = g_settings->symbols();
+    bool present = false;
+    for (const auto& s : syms) present = present || s == sym;
+    if (!sym.length() || present) { redirect(req); return; }
+    // Something else was added meanwhile: the limit holds.
+    const size_t cap = g_removed.size > kMaxSymbols ? g_removed.size : kMaxSymbols;
+    if (syms.size() + 1 > cap) { redirect(req, "full"); return; }
+    const size_t at = g_removed.index < syms.size() ? g_removed.index : syms.size();
+    syms.insert(syms.begin() + at, sym);
+    save_symbols(syms);
+    g_removed.symbol = "";
+    redirect(req, "restored", webcheck::valid_symbol(sym.c_str()) ? sym : String());
   });
 
   // Machine-readable identity for the Rozakos Home app's LAN discovery
-  // (mDNS confirm + subnet-scan probe). Contract:
+  // (mDNS confirm + subnet-scan probe). Always open. Contract:
   // Keep these fields in sync with the Rozakos Home app.
   g_server.on("/api/device-info", HTTP_GET, [](AsyncWebServerRequest* req) {
     JsonDocument d;
@@ -221,6 +499,7 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
     d["fw"]        = cfg::FW_VERSION;
     d["mac"]       = device_identity::macString();
     d["webUiPath"] = "/settings";
+    d["password"]  = g_settings->webPassword().length() > 0;
     JsonArray caps = d["capabilities"].to<JsonArray>();
     caps.add("web_ui");
     caps.add("settings");
@@ -229,28 +508,73 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
     send_json(req, 200, d);
   });
 
-  // Live watchlist as shown on the display. Small on purpose (~60 B/symbol).
+  // Live watchlist as shown on the display, so open like the screen itself.
+  // Small on purpose (~60 B/symbol).
   g_server.on("/api/state", HTTP_GET, [](AsyncWebServerRequest* req) {
     if (!g_quotes) { send_error(req, 404, "no live state"); return; }
     JsonDocument d;
     JsonArray arr = d["quotes"].to<JsonArray>();
     Session session = Session::Unknown;
-    for (const Quote& q : g_quotes->snapshot()) {
-      JsonObject o = arr.add<JsonObject>();
-      o["symbol"] = q.symbol;
-      if (!isnan(q.last))      o["price"]      = serialized(String(q.last, 2));
-      else                     o["price"]      = nullptr;
-      if (!isnan(q.changePct)) o["change_pct"] = serialized(String(q.changePct, 2));
-      else                     o["change_pct"] = nullptr;
-      o["fresh"] = q.fresh;
-      if (q.extended()) {
-        o["ext_price"] = serialized(String(q.extPrice, 2));
-        if (!isnan(q.extChangePct)) o["ext_change_pct"] = serialized(String(q.extChangePct, 2));
+    g_quotes->read([&](const std::vector<Quote>& quotes) {
+      auto number = [](float v, int decimals) { return serialized(String(v, decimals)); };
+      for (const Quote& q : quotes) {
+        JsonObject o = arr.add<JsonObject>();
+        o["symbol"] = q.symbol;
+        if (!isnan(q.last))      o["price"]      = number(q.last, util::price_decimals(q.last));
+        else                     o["price"]      = nullptr;
+        if (!isnan(q.changePct)) o["change_pct"] = number(q.changePct, 2);
+        else                     o["change_pct"] = nullptr;
+        o["fresh"] = q.fresh;
+        if (q.extended()) {
+          o["ext_price"] = number(q.extPrice, util::price_decimals(q.extPrice));
+          if (!isnan(q.extChangePct)) o["ext_change_pct"] = number(q.extChangePct, 2);
+        }
+        if (q.session != Session::Unknown) session = q.session;
       }
-      if (q.session != Session::Unknown) session = q.session;
-    }
+    });
     if (const char* name = session_name(session)) d["market_state"] = name;
-    d["updated"] = (long long)g_quotes->lastUpdate();
+    const time_t updated = g_quotes->lastUpdate();
+    const time_t now = time(nullptr);
+    d["updated"] = (long long)updated;
+    // For the web page: seconds since the last refresh, by the board's own
+    // clock, so the browser's clock does not matter.
+    if (updated == 0)                  d["age"] = nullptr;
+    else if (now >= updated)           d["age"] = (long)(now - updated);
+    else                               d["age"] = 0;
+    d["refresh_s"] = g_settings->refreshSeconds();
+    const String problem = g_quotes->problem();
+    if (problem.length()) d["problem"] = problem;
+    const PowerSettings p = g_settings->power();
+    if (p.battery) {
+      const battery::State b = battery::state(p.batteryCal);
+      JsonObject o = d["battery"].to<JsonObject>();
+      if (b.valid) o["percent"] = b.percent;
+      else         o["percent"] = nullptr;
+      o["low"] = b.valid && b.low;
+    }
+    send_json(req, 200, d);
+  });
+
+  // How the board is doing, to look at after a change or when it misbehaves.
+  // Bytes throughout; "stack_left" is what each task never touched.
+  g_server.on("/api/health", HTTP_GET, [](AsyncWebServerRequest* req) {
+    if (!logged_in(req)) {
+      send_error(req, 401, "A password is set. Log in on the ticker's web page.");
+      return;
+    }
+    JsonDocument d;
+    d["fw"]       = cfg::FW_VERSION;
+    d["uptime_s"] = millis() / 1000;
+    d["reset"]    = reset_name();
+    d["rssi"]     = WiFi.RSSI();
+    JsonObject heap = d["heap"].to<JsonObject>();
+    heap["free"]    = ESP.getFreeHeap();
+    heap["largest"] = ESP.getMaxAllocHeap();
+    heap["lowest"]  = ESP.getMinFreeHeap();
+    JsonObject stack = d["stack_left"].to<JsonObject>();
+    for (const char* task : {"ui", "net", "async_tcp"}) {
+      stack[task] = uxTaskGetStackHighWaterMark(xTaskGetHandle(task));
+    }
     send_json(req, 200, d);
   });
 
@@ -261,7 +585,7 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
     JsonArray arr = d["symbols"].to<JsonArray>();
     for (const auto& sym : g_settings->symbols()) arr.add(sym);
     d["refresh_s"]   = g_settings->refreshSeconds();
-    d["max_symbols"] = kMaxApiSymbols;
+    d["max_symbols"] = kMaxSymbols;
     d["has_api_key"] = g_settings->apiKey().length() > 0;
     send_json(req, 200, d);
   });
@@ -270,23 +594,30 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
   // field optional; symbols replace the watchlist in the given order.
   auto* post_settings = new AsyncCallbackJsonWebHandler(
       "/api/settings", [](AsyncWebServerRequest* req, JsonVariant& body) {
+        if (!same_site(req)) { send_error(req, 403, "refused: not from this device's page"); return; }
+        if (!logged_in(req)) {
+          // The app shows this text as it is.
+          send_error(req, 401, "A password is set. Change settings on the ticker's web page.");
+          return;
+        }
         if (!body.is<JsonObject>()) { send_error(req, 400, "expected a JSON object"); return; }
         JsonObject in = body.as<JsonObject>();
 
-        std::vector<String> symbols = g_settings->symbols();
+        const std::vector<String> current = g_settings->symbols();
+        std::vector<String> symbols = current;
         if (in["symbols"].is<JsonArray>()) {
           symbols.clear();
           for (JsonVariant v : in["symbols"].as<JsonArray>()) {
             String sym = v.as<String>();
             sym.trim();
             sym.toUpperCase();
-            if (!valid_symbol(sym)) { send_error(req, 400, "invalid symbol"); return; }
+            if (!webcheck::valid_symbol(sym.c_str())) { send_error(req, 400, "invalid symbol"); return; }
             bool dup = false;
             for (const auto& e : symbols) dup = dup || e == sym;
             if (!dup) symbols.push_back(sym);
           }
-          if (symbols.empty())                  { send_error(req, 400, "keep at least one symbol"); return; }
-          if (symbols.size() > kMaxApiSymbols)  { send_error(req, 400, "too many symbols"); return; }
+          if (symbols.empty()) { send_error(req, 400, "keep at least one symbol"); return; }
+          if (!webcheck::list_allowed(current, symbols)) { send_error(req, 400, "too many symbols"); return; }
         }
 
         uint32_t refresh = g_settings->refreshSeconds();

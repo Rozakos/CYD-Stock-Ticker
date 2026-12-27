@@ -2,11 +2,11 @@
 
 class SettingsStore;
 
+// How the ticker is set up. Changes are made on its web page; this screen shows
+// the way there.
 namespace settings_screen {
 
-void init(SettingsStore* settings);  // call once at startup
-void show();                          // load + populate
-void tick();                          // refresh dynamic fields (RSSI, IP)
-bool active();
+void show(SettingsStore* settings);
+void tick();   // every UI poll
 
 }  // namespace settings_screen

@@ -50,7 +50,7 @@ pipeline {
         // committed template the README tells humans to copy; CI does the same.
         //
         // This proves the code COMPILES. It does not produce a flashable image
-        // for a real network - the artifact carries placeholder credentials and
+        // for a real network - the artifact carries no credentials and
         // the device is provisioned over BLE anyway.
         sh '''
           if [ ! -f src/secrets.h ]; then

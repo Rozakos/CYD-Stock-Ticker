@@ -2,17 +2,20 @@
 #include "WiFi.h"
 #include "LittleFS.h"
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 
 namespace {
 const auto kBoot = std::chrono::steady_clock::now();
+std::atomic<uint32_t> g_skipped{0};
 }
 
 uint32_t millis() {
   using namespace std::chrono;
-  return (uint32_t)duration_cast<milliseconds>(steady_clock::now() - kBoot).count();
+  return (uint32_t)duration_cast<milliseconds>(steady_clock::now() - kBoot).count() + g_skipped;
 }
+void sim_skip(uint32_t ms) { g_skipped += ms; }
 uint32_t micros() {
   using namespace std::chrono;
   return (uint32_t)duration_cast<microseconds>(steady_clock::now() - kBoot).count();
@@ -37,11 +40,3 @@ SerialStub   Serial;
 WiFiStub     WiFi;
 LittleFSStub LittleFS;
 EspStub      ESP;
-
-// fs_littlefs::lock/unlock stubs — the sim has no concurrent FS access so
-// no real serialization is needed. The device build links the real ones
-// from src/display/fs_littlefs.cpp.
-namespace fs_littlefs {
-void lock()   {}
-void unlock() {}
-}  // namespace fs_littlefs

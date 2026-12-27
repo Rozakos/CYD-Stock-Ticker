@@ -82,11 +82,6 @@ class LittleFSStub {
  public:
   // Writable root (settings). Created on begin().
   static constexpr const char* kRoot = "sim_data";
-  // Optional read-only overlay searched for files missing from kRoot
-  // (sim_main points it at the project root so /logos/<sym>.png lookups
-  // can find sim/logo_src/<sym>.png as a fallback if anything still
-  // tries that path).
-  std::string read_overlay;
 
   bool begin(bool /*format_if_failed*/ = false) {
     std::error_code ec;
@@ -95,11 +90,19 @@ class LittleFSStub {
   }
 
   bool exists(const char* path) {
-    if (std::filesystem::exists(write_path(path))) return true;
-    if (!read_overlay.empty()) return std::filesystem::exists(overlay_path(path));
-    return false;
+    return std::filesystem::exists(write_path(path));
   }
   bool exists(const String& path) { return exists(path.c_str()); }
+
+  bool rename(const String& from, const char* to) {
+    std::error_code ec;
+    std::filesystem::rename(write_path(from.c_str()), write_path(to), ec);
+    return !ec;
+  }
+  bool remove(const String& path) {
+    std::error_code ec;
+    return std::filesystem::remove(write_path(path.c_str()), ec);
+  }
 
   File open(const String& path, const char* mode) { return open(path.c_str(), mode); }
   File open(const char* path, const char* mode) {
@@ -111,14 +114,8 @@ class LittleFSStub {
         std::error_code ec;
         std::filesystem::create_directories(parent, ec);
       }
-      return File(std::fopen(host.string().c_str(), mode));
     }
-    if (auto* fp = std::fopen(host.string().c_str(), mode)) return File(fp);
-    if (!read_overlay.empty()) {
-      auto over = overlay_path(path);
-      return File(std::fopen(over.string().c_str(), mode));
-    }
-    return File();
+    return File(std::fopen(host.string().c_str(), mode));
   }
 
  private:
@@ -129,9 +126,6 @@ class LittleFSStub {
   }
   static std::filesystem::path write_path(const char* p) {
     return std::filesystem::path(kRoot) / strip_leading_slash(p);
-  }
-  std::filesystem::path overlay_path(const char* p) const {
-    return std::filesystem::path(read_overlay) / strip_leading_slash(p);
   }
 };
 

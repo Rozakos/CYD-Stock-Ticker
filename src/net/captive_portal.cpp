@@ -6,6 +6,7 @@
 #include <WiFi.h>
 
 #include "../settings/settings_store.h"
+#include "../ui/brand_data.h"
 #include "wifi_mgr.h"
 
 namespace captive_portal {
@@ -68,11 +69,14 @@ String scanPage() {
             "<style>"
             "body{font-family:system-ui,sans-serif;max-width:480px;margin:1em auto;padding:0 1em;background:#111;color:#eee}"
             "h1{font-size:1.2em}"
+            ".brand{background:#fff;border-radius:12px;padding:12px}"
+            ".brand img{display:block;width:100%;max-width:300px;height:auto;margin:0 auto}"
             "label{display:block;margin:1em 0 .25em;font-size:.9em;color:#9af}"
             "select,input{width:100%;padding:.6em;background:#222;color:#eee;border:1px solid #444;border-radius:4px;font:inherit;box-sizing:border-box}"
             "button{margin-top:1.5em;padding:.7em 1.4em;background:#39f;color:#fff;border:0;border-radius:4px;cursor:pointer;font-size:1em}"
             ".note{font-size:.8em;color:#888;margin-top:.25em}"
             "</style>"
+            "<div class=brand><img src=/logo.png alt='Rozakos Industries'></div>"
             "<h1>Connect CYD to your WiFi</h1>"
             "<form method=POST action=/save>"
             "<label>Network</label>"
@@ -96,7 +100,9 @@ String savedPage(const String& ssid) {
   html += F("<!doctype html><meta charset=utf-8>"
             "<meta name=viewport content='width=device-width,initial-scale=1'>"
             "<title>CYD WiFi Setup</title>"
-            "<style>body{font-family:system-ui,sans-serif;max-width:480px;margin:2em auto;padding:0 1em;background:#111;color:#eee}h1{font-size:1.2em}</style>"
+            "<style>body{font-family:system-ui,sans-serif;max-width:480px;margin:2em auto;padding:0 1em;background:#111;color:#eee}h1{font-size:1.2em}"
+            ".brand{background:#fff;border-radius:12px;padding:12px}.brand img{display:block;width:100%;max-width:300px;height:auto;margin:0 auto}</style>"
+            "<div class=brand><img src=/logo.png alt='Rozakos Industries'></div>"
             "<h1>Saved.</h1><p>Device is reconnecting to <b>");
   html += htmlEscape(ssid);
   html += F("</b>. The setup AP will disappear in a few seconds. "
@@ -111,6 +117,16 @@ void handleRoot(AsyncWebServerRequest* req) {
 
 void handleSave(AsyncWebServerRequest* req) {
   log_i("[portal] POST /save from %s", req->client()->remoteIP().toString().c_str());
+  // Another website must not be able to post Wi-Fi details here. Phones'
+  // sign-in windows may send no Origin, or "null".
+  if (req->hasHeader("Origin")) {
+    const String origin = req->getHeader("Origin")->value();
+    if (origin != "null" && origin != "http://" + req->host()) {
+      req->send(403, "text/plain", "refused");
+      return;
+    }
+  }
+
   String ssid = req->hasParam("ssid_manual", true) && req->getParam("ssid_manual", true)->value().length()
                   ? req->getParam("ssid_manual", true)->value()
                   : (req->hasParam("ssid", true) ? req->getParam("ssid", true)->value() : String());
@@ -156,6 +172,9 @@ void begin(SettingsStore& settings) {
 
   g_server->on("/",     HTTP_GET,  handleRoot);
   g_server->on("/save", HTTP_POST, handleSave);
+  g_server->on("/logo.png", HTTP_GET, [](AsyncWebServerRequest* req) {
+    req->send(req->beginResponse(200, "image/png", brand::LOGO_PNG, brand::LOGO_PNG_LEN));
+  });
 
   // Captive-portal probe URLs across vendors. Returning a redirect makes
   // the phone's OS pop the "Sign in to network" sheet, which auto-loads "/".
