@@ -57,6 +57,10 @@ class SettingsStore {
               uint32_t refreshSeconds,
               const String& symbolsCsv);
 
+  // Changes on every update(), so the net task fetches at once instead of
+  // waiting for the next refresh.
+  uint32_t revision() const { return _revision; }
+
   PowerSettings power() const;
   void setPower(const PowerSettings& p);
 
@@ -81,4 +85,5 @@ class SettingsStore {
   String   _wifiPass;
   String   _webPassword;
   PowerSettings _power;
+  volatile uint32_t _revision = 0;
 };

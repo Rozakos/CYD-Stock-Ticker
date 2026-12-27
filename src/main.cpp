@@ -156,6 +156,8 @@ void netTask(void*) {
   if (wifi_mgr::connected()) bringUpStaServices();
 
   uint32_t lastFetch = 0;
+  uint32_t waitMs    = 0;                // until the next fetch; 0 = now
+  uint32_t settingsSeen = g_settings.revision();
   // Transport watchdog: consecutive fetch cycles in which not a single HTTP
   // request got a server response (any status counts, even 401 — only pure
   // transport death trips this). lwIP can wedge with the WiFi link still up
@@ -230,9 +232,12 @@ void netTask(void*) {
     if (wifi_mgr::connected()) {
       ap_mode_was = false;
       bringUpStaServices();
-      uint32_t every = g_settings.refreshSeconds();
-      if (every > 60 && g_quoteStore.problem().length()) every = 60;   // retry sooner
-      if (lastFetch == 0 || millis() - lastFetch > every * 1000UL) {
+      // New watchlist or token: do not wait for the next refresh.
+      if (settingsSeen != g_settings.revision()) {
+        settingsSeen = g_settings.revision();
+        waitMs = 0;
+      }
+      if (millis() - lastFetch >= waitMs) {
         // Never start HTTP/TLS work on a starved heap: a web-admin page
         // render transiently takes ~20 KB, and driving lwIP into ENOMEM
         // mid-request is what wedges its DNS client for good (heap
@@ -241,9 +246,11 @@ void netTask(void*) {
         if (ESP.getFreeHeap() < 12 * 1024 || ESP.getMaxAllocHeap() < 6 * 1024) {
           log_w("[net] deferring fetch: heap starved (free=%u largest=%u)",
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
-          lastFetch = millis() - (g_settings.refreshSeconds() * 1000UL) + 3000;
+          waitMs = 3000;
         } else if (fetcher::fetchQuotes(g_settings, g_quoteStore)) {
-          lastFetch = millis();
+          uint32_t every = g_settings.refreshSeconds();
+          if (every > 60 && g_quoteStore.problem().length()) every = 60;   // retry sooner
+          waitMs = every * 1000;
           if (fetcher::sawHttpResponseThisCycle()) {
             deadFetchCycles = 0;
             g_watchdogRestarted = 0;
@@ -264,8 +271,9 @@ void netTask(void*) {
             WiFi.reconnect();
           }
         } else {
-          lastFetch = millis() - (g_settings.refreshSeconds() * 1000UL) + 5000;
+          waitMs = 5000;   // no symbols or no token yet
         }
+        lastFetch = millis();
       }
       HistoryRequest hr;
       if (g_quoteStore.takePendingHistory(hr)) {

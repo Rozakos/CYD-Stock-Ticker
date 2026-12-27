@@ -280,6 +280,7 @@ void SettingsStore::update(const String& apiKey,
                    ? cfg::MIN_REFRESH_SECONDS
                    : refreshSeconds;
   _symbolsCsv = symbolsCsv;
+  _revision = _revision + 1;
   save();
   xSemaphoreGive(_mu);
 }

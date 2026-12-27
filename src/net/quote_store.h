@@ -122,6 +122,7 @@ class QuoteStore {
   // Net task: returns true if a request is pending and copies it out
   // (clearing the pending state). Otherwise returns false.
   bool     takePendingHistory(HistoryRequest& out);
+  bool     historyPending() const { return _historyPending; }
 
   // True if `gen` is still the most recent request issued.
   bool     historyGenCurrent(uint32_t gen) const;
@@ -139,7 +140,7 @@ class QuoteStore {
   volatile uint32_t  _revision   = 0;
   History            _history;
   HistoryRequest     _pendingHistory;
-  bool               _historyPending = false;
+  volatile bool      _historyPending = false;
   uint32_t           _historyGen     = 0;
   bool               _historyError   = false;
 };

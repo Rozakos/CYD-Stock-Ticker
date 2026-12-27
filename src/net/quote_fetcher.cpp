@@ -44,6 +44,7 @@ void prepareApiTransport() {
     g_apiClient.setInsecure();
     log_w("[tls] certificate verification disabled");
   }
+  g_apiClient.setHandshakeTimeout(15);   // seconds; the default is two minutes
   g_apiHttp.setTimeout(10000);
   g_apiHttp.setReuse(true);
   g_apiHttp.setUserAgent(cfg::API_USER_AGENT);
@@ -61,6 +62,68 @@ void abortApiRequest() {
   g_apiClient.stop();
   g_apiHttp.setReuse(true);
 }
+
+// The body of the current reply, read through a small buffer (the TLS client
+// makes several calls per read()). It never reads past Content-Length: that is
+// what lets the next request use the same connection.
+class Body {
+ public:
+  Body() : _known(g_apiHttp.getSize() >= 0),
+           _left(_known ? g_apiHttp.getSize() : 0) {}
+
+  bool   known() const { return _known; }
+  size_t left() const { return _left + _have - _at; }
+
+  // The two calls ArduinoJson makes on a custom reader.
+  int read() { return (_at < _have || fill(kIdleMs)) ? _buf[_at++] : -1; }
+  size_t readBytes(char* out, size_t n) {
+    size_t got = 0;
+    while (got < n && (_at < _have || fill(kIdleMs))) {
+      const size_t take = std::min(n - got, _have - _at);
+      memcpy(out + got, _buf + _at, take);
+      _at += take;
+      got += take;
+    }
+    return got;
+  }
+
+  // Ends the request. Whatever is left unread is thrown away so the connection
+  // stays usable: a new TLS session costs two seconds and ~35 KB in one piece.
+  void finish() {
+    bool clean = _known && _left <= kDrainMax;
+    while (clean && _left) clean = fill(kDrainIdleMs);
+    if (clean) finishApiRequest();
+    else       abortApiRequest();
+  }
+
+ private:
+  static constexpr uint32_t kIdleMs      = 10000;
+  static constexpr uint32_t kDrainIdleMs = 2000;
+  static constexpr size_t   kDrainMax    = 32768;
+
+  bool fill(uint32_t idleMs) {
+    const uint32_t started = millis();
+    while (_left && millis() - started < idleMs) {
+      const int ready = g_apiClient.available();
+      if (ready > 0) {
+        const int got = g_apiClient.read(_buf, std::min({(size_t)ready, _left, sizeof(_buf)}));
+        if (got <= 0) return false;
+        _left -= got;
+        _have = got;
+        _at   = 0;
+        return true;
+      }
+      if (!g_apiClient.connected()) return false;
+      vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    return false;
+  }
+
+  bool    _known;                 // the reply has a Content-Length
+  size_t  _left;                  // bytes still on the connection
+  size_t  _have = 0, _at = 0;
+  uint8_t _buf[128];
+};
 
 // Set whenever any request in the current fetch cycle gets a real HTTP
 // status back; cleared at the top of fetchQuotes. See header.
@@ -139,27 +202,30 @@ int startApiGet(const String& url, const String& token) {
 // at the end of the cycle so the heap recovers before the next retry.
 bool g_logoFetchStarved = false;
 
+// Why the last fetchAndParse failed although the server answered 200.
+bool g_outOfMemory = false;
+
 bool fetchAndParse(const String& url, const String& token,
                    const JsonDocument& filter, JsonDocument& doc,
                    int* status = nullptr) {
-  int code = startApiGet(url, token);
+  g_outOfMemory = false;
+  const int code = startApiGet(url, token);
   if (status) *status = code;
-
-  if (code != 200) {
+  if (code < 0) {
     log_w("HTTP %d %s", code, url.c_str());
     abortApiRequest();
     return false;
   }
 
-  DeserializationError err = deserializeJson(
-      doc, g_apiHttp.getStream(), DeserializationOption::Filter(filter));
-  if (err) {
-    abortApiRequest();
-    log_w("json parse: %s", err.c_str());
-    return false;
-  }
-  finishApiRequest();
-  return true;
+  Body body;
+  DeserializationError err = DeserializationError::EmptyInput;
+  if (code == 200 && body.known())
+    err = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+  body.finish();
+  if (code != 200) log_w("HTTP %d %s", code, url.c_str());
+  else if (err)    log_w("json parse: %s", err.c_str());
+  g_outOfMemory = err == DeserializationError::NoMemory || doc.overflowed();
+  return code == 200 && !err;
 }
 
 bool logoExists(const String& path) {
@@ -267,7 +333,8 @@ bool fetchLogo(const String& symbol, const String& token) {
   int code = startApiGet(url, token);
   log_i("[logo] %s HTTP %d", symbol.c_str(), code);
   if (code != 200) {
-    abortApiRequest();
+    if (code > 0) Body().finish();
+    else          abortApiRequest();
     return false;
   }
 
@@ -556,22 +623,26 @@ bool fetchQuotes(SettingsStore& settings, QuoteStore& store) {
     }
   }
 
+  keepLastGood(out, store.snapshot());   // a symbol missing from this reply
   if (!gotAny) {
-    // Keep the last good prices and their time on screen. Storing the empty
-    // result with a new timestamp blanked every row on a single failed request
-    // and hid it, because the "stale" warning looks at that timestamp.
-    keepLastGood(out, store.snapshot());
+    // Keep the time of the last good prices too: storing the empty result with a
+    // new one blanked every row on a single failed request and hid it, because
+    // the "stale" warning looks at that time.
     store.setQuotes(std::move(out), store.lastUpdate());
     if (g_certRejected)         store.setProblem("cert error");
     else if (lastCode == 401 || lastCode == 403) store.setProblem("token refused");
     else if (lastCode > 0 && lastCode != 200)    store.setProblem(String("HTTP ") + lastCode);
     else if (lastCode < 0)      store.setProblem("no server");
+    else if (g_outOfMemory)     store.setProblem("low memory");
     else                        store.setProblem("no data");
     return true;
   }
   store.setProblem("");
+  store.setQuotes(std::move(out), time(nullptr));
 
+  // Prices are on screen now; the logos may take their time.
   for (const auto& sym : syms) {
+    if (store.historyPending()) break;   // the chart goes first, logos next round
     fetchLogo(sym, token);
     vTaskDelay(pdMS_TO_TICKS(150));  // gentle on the API between calls
   }
@@ -583,11 +654,6 @@ bool fetchQuotes(SettingsStore& settings, QuoteStore& store) {
     log_w("[logo] downloads heap-starved this cycle — releasing connection");
     releaseApiConnection();
   }
-
-  keepLastGood(out, store.snapshot());   // a symbol missing from one reply
-  time_t now;
-  time(&now);
-  store.setQuotes(std::move(out), now);
   return true;
 }
 
