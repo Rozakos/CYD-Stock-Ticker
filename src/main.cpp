@@ -1,19 +1,21 @@
 #include <Arduino.h>
 #include <LittleFS.h>
 #include <WiFi.h>
+#include <dirent.h>
 #include <esp32-hal.h>      // disableCore0WDT
 #include <esp_bt.h>         // esp_bt_mem_release
 #include <lvgl.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <atomic>
 
 #include "config.h"
-#include "display/fs_littlefs.h"
 #include "display/lgfx_cyd.hpp"
 #include "display/lvgl_bridge.h"
 #include "net/ble_provisioning.h"
 #include "net/captive_portal.h"
+#include "net/icon_store.h"
 #include "net/mdns_svc.h"
 #include "net/quote_fetcher.h"
 #include "net/quote_store.h"
@@ -24,10 +26,8 @@
 #include "settings/settings_store.h"
 #include "ui/detail_screen.h"
 #include "ui/list_screen.h"
-#include "ui/logos.h"
 #include "ui/settings_screen.h"
 #include "ui/splash.h"
-#include "ui/styles.h"
 #include "ui/wifi_setup_screen.h"
 
 namespace {
@@ -49,18 +49,10 @@ constexpr uint32_t SPLASH_MAX_MS = 20000;   // never stay on the logo for good
 
 void uiTask(void*) {
   xSemaphoreTake(g_lvglMu, portMAX_DELAY);
-  styles::init();
-  logos::prepareRuntimeDecoder();
-  // Decode the cached logo PNGs NOW, while the heap still has its pristine
-  // boot-time contiguous block — once the TLS session and the row widgets
-  // carve it up, runtime decodes mostly fail and rows fall back to badges.
-  logos::prewarmRuntimeCache(g_settings.symbols());
-  settings_screen::init(&g_settings);
-  list_screen::build(&g_quoteStore, &g_settings);
-  logos::releaseRuntimeDecoder();
-  // Initial screen is chosen by netTask once it knows STA vs AP state;
-  // until then the boot logo stays on the panel.
-  lv_screen_load(list_screen::screen());
+  list_screen::init(&g_quoteStore, &g_settings);
+  // netTask replaces it when the setup screen is needed instead. Until it has
+  // decided, the boot logo stays on the panel.
+  list_screen::show();
   xSemaphoreGive(g_lvglMu);
 
   const uint32_t started = millis();
@@ -147,7 +139,7 @@ void netTask(void*) {
     web_admin::begin(&g_settings, &g_quoteStore);
     mdns_svc::begin();
     xSemaphoreTake(g_lvglMu, portMAX_DELAY);
-    lv_screen_load(list_screen::screen());
+    list_screen::show();
     xSemaphoreGive(g_lvglMu);
     g_firstScreen = true;
     sta_services_up = true;
@@ -164,7 +156,7 @@ void netTask(void*) {
   // (e.g. TCP PCB exhaustion after a burst of web-UI connections): inbound
   // HTTP stops answering AND outbound connects time out, and it never
   // self-heals. A clean reboot is the only reliable unwedge; boots are
-  // cheap (settings + logo cache persist, prewarm remounts the icons).
+  // cheap (settings and icons are in flash).
   uint32_t deadFetchCycles = 0;
   // If the last restart did not help, the internet or the server is down, not
   // our TCP stack: keep the last prices on screen and try a restart rarely.
@@ -277,15 +269,10 @@ void netTask(void*) {
       }
       HistoryRequest hr;
       if (g_quoteStore.takePendingHistory(hr)) {
-        fetcher::fetchHistory(g_settings, g_quoteStore,
-                              hr.symbol, hr.range, hr.gen);
+        fetcher::fetchHistory(g_settings, g_quoteStore, hr);
+      } else {
+        fetcher::fetchNextIcon(g_settings, g_quoteStore);   // when nobody waits for a chart
       }
-      // The UI defers runtime logo decodes when the largest contiguous heap
-      // block is too small — usually because our persistent TLS session holds
-      // ~40 KB of it. Drop the session so the block recovers; list_screen's
-      // retry sweep mounts the logo within seconds and the next fetch
-      // reconnects transparently.
-      if (logos::consumeDecodeStarved()) fetcher::releaseApiConnection();
     } else if (wifi_mgr::apActive() && !ap_mode_was) {
       // Reconnect attempt failed and we fell back to AP — re-arm the portal.
       ap_mode_was = true;
@@ -335,6 +322,19 @@ void netTask(void*) {
   }
 }
 
+// Up to 1.1.0 the logos were files here. Straight to the file system calls: the
+// Arduino ones log an error on every boot when the folder is not there.
+void removeOldLogos() {
+  const char* const folder = "/littlefs/logos";
+  DIR* dir = opendir(folder);
+  if (!dir) return;
+  while (const dirent* file = readdir(dir)) {
+    unlink((String(folder) + "/" + file->d_name).c_str());
+  }
+  closedir(dir);
+  rmdir(folder);
+}
+
 }  // namespace
 
 void setup() {
@@ -345,21 +345,16 @@ void setup() {
   if (!LittleFS.begin(true)) {
     log_e("LittleFS mount failed");
   }
-  // One-shot wipe of stale cached logos when the logo-cache version changes,
-  // so they re-download at the current server quality (the on-disk cache is
-  // keyed only by 48x48 dims, so a same-size quality bump is otherwise unseen).
-  fetcher::purgeStaleLogoCache(cfg::LOGO_CACHE_VERSION);
+  removeOldLogos();
   g_settings.begin(API_TOKEN_SEED, WIFI_SSID, WIFI_PASS);
-  fetcher::pruneUnusedLogos(g_settings.symbols());
   g_quoteStore.begin();
+  g_quoteStore.setSymbols(g_settings.symbols());   // the list is there before the first prices
 
   // Provisioned boot: BLE will never run (netTask skips ble_prov::begin),
   // but linking NimBLE statically reserves the BT controller's ~50 KB of
-  // DRAM regardless. Hand it back to the heap NOW, before the tasks start —
-  // the returned regions are fragmented (sub-16 KB), and doing this before
-  // logos::prewarmRuntimeCache lets the ~9 KB logo bitmaps settle into
-  // those fragments (TLSF good-fit) instead of carving up the big
-  // contiguous block that mbedTLS needs for the TLS buffers.
+  // DRAM regardless. Hand it back to the heap before the tasks start: they
+  // settle into its fragments (below 16 KB each) and leave the one big block
+  // to mbedTLS.
   if (g_settings.wifiSsid().length() > 0) {
     esp_bt_mem_release(ESP_BT_MODE_BTDM);
   }
@@ -377,15 +372,10 @@ void setup() {
 
   lv_init();
   bridge::init(&g_gfx);
-  fs_littlefs::init();
 
   g_lvglMu = xSemaphoreCreateMutex();
+  icon_store::begin(g_lvglMu);
 
-  // 12288, up from 8192: the lodepng switch moved runtime logo decodes onto
-  // this task (make()/prewarm), and lodepng keeps its decoder state on the
-  // caller's stack where pngle kept it on the heap. 8 KB left no margin
-  // under LVGL rendering + a decode — overflow presented as a silent UI
-  // freeze with netTask still fetching.
   xTaskCreatePinnedToCore(uiTask,  "ui",  12288, nullptr, 2, nullptr, 1);
   xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 1, nullptr, 0);
 }

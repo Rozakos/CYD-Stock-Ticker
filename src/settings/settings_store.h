@@ -34,11 +34,8 @@ class SettingsStore {
   String        wifiSsid() const;
   String        wifiPass() const;
 
-  // Favourites — symbols the user pinned to the top of the list via a
-  // long-press on the row. Stored as an upper-case CSV in
-  // /settings.json under "favourites". Order is preserved (first-pinned
-  // sorts first within the favourites block).
-  std::vector<String> favourites() const;
+  // Favourites: symbols the user pinned to the top of the list with a long
+  // press. An upper-case CSV in /settings.json under "favourites".
   bool isFavourite(const String& symbol) const;
   // Adds the symbol to favourites if absent, removes it if present.
   // Returns the new state (true = is now favourite). Persists to LittleFS.

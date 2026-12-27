@@ -4,7 +4,6 @@
 #include <LittleFS.h>
 
 #include "../config.h"
-#include "../display/fs_littlefs.h"
 
 namespace {
 
@@ -21,6 +20,17 @@ std::vector<String> split_csv(const String& s) {
     start = comma + 1;
   }
   return out;
+}
+
+// The entry of `symbol` in "AAPL,MSFT" or "AAPL=10,MSFT=2.5", or nullptr. The
+// UI asks for every stock once a second, so nothing is copied or split.
+const char* find_entry(const String& csv, const String& symbol) {
+  const size_t n = symbol.length();
+  for (const char* p = csv.c_str(); n && p; p = strchr(p, ',')) {
+    if (*p == ',') ++p;
+    if (!strncasecmp(p, symbol.c_str(), n) && (!p[n] || p[n] == ',' || p[n] == '=')) return p;
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -44,7 +54,6 @@ void SettingsStore::load(const char* seedKey,
     _wifiPass   = seedWifiPass ? seedWifiPass : "";
   };
 
-  fs_littlefs::Guard g;
   if (!LittleFS.exists(cfg::SETTINGS_PATH)) {
     defaults();
     needSave = true;
@@ -95,7 +104,6 @@ void SettingsStore::save() const {
   // Write a new file and swap it in. Writing over the old one meant a power
   // cut at the wrong moment lost the Wi-Fi password, token and watchlist.
   // LittleFS renames atomically over an existing file.
-  fs_littlefs::Guard g;
   const String tmp = String(cfg::SETTINGS_PATH) + ".new";
   File f = LittleFS.open(tmp, "w");
   if (!f) {
@@ -132,22 +140,11 @@ std::vector<String> SettingsStore::symbols() const {
   return split_csv(csv);
 }
 
-std::vector<String> SettingsStore::favourites() const {
-  xSemaphoreTake(_mu, portMAX_DELAY);
-  String csv = _favouritesCsv;
-  xSemaphoreGive(_mu);
-  return split_csv(csv);
-}
-
 bool SettingsStore::isFavourite(const String& symbol) const {
-  String upper = symbol;
-  upper.trim();
-  upper.toUpperCase();
-  if (!upper.length()) return false;
-  for (const auto& f : favourites()) {
-    if (f == upper) return true;
-  }
-  return false;
+  xSemaphoreTake(_mu, portMAX_DELAY);
+  const bool v = find_entry(_favouritesCsv, symbol) != nullptr;
+  xSemaphoreGive(_mu);
+  return v;
 }
 
 bool SettingsStore::toggleFavourite(const String& symbol) {
@@ -176,24 +173,12 @@ bool SettingsStore::toggleFavourite(const String& symbol) {
 }
 
 float SettingsStore::shares(const String& symbol) const {
-  String upper = symbol;
-  upper.trim();
-  upper.toUpperCase();
-  if (!upper.length()) return 0.0f;
-
   xSemaphoreTake(_mu, portMAX_DELAY);
-  String csv = _sharesCsv;
+  const char* entry = find_entry(_sharesCsv, symbol);
+  const char* value = entry ? entry + symbol.length() : "";
+  const float qty   = *value == '=' ? (float)atof(value + 1) : 0.0f;
   xSemaphoreGive(_mu);
-
-  for (const auto& tok : split_csv(csv)) {
-    int eq = tok.indexOf('=');
-    if (eq <= 0) continue;
-    if (tok.substring(0, eq) == upper) {
-      float qty = tok.substring(eq + 1).toFloat();
-      return qty > 0.0f ? qty : 0.0f;
-    }
-  }
-  return 0.0f;
+  return qty > 0.0f ? qty : 0.0f;
 }
 
 void SettingsStore::setShares(const String& symbol, float qty) {

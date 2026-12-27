@@ -510,10 +510,6 @@ void write_settings_page(Writer& out, const PageModel& m) {
     if (i < m.symbols.size()) write_row(out, m, i);
   }
   out.print(F("</ul>"));
-  if (m.symbols.size() > 5) {
-    out.print(F("<p class=hint>The ticker has memory for about 5 logos; other stocks show "
-                "a letter there.</p>"));
-  }
   out.print(DATALIST_HTML);
   out.print(F("</section><section><h1>Settings</h1>"));
 

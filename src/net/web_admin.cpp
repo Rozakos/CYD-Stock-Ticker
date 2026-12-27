@@ -4,7 +4,10 @@
 #include <ArduinoJson.h>
 #include <AsyncJson.h>
 #include <ESPAsyncWebServer.h>
+#include <WiFi.h>
 #include <esp_random.h>
+#include <esp_system.h>
+#include <freertos/task.h>
 #include <math.h>
 
 #include <memory>
@@ -14,6 +17,7 @@
 #include "../settings/settings_store.h"
 #include "../ui/brand_data.h"
 #include "../util/battery_math.h"
+#include "../util/price_text.h"
 #include "../util/web_auth.h"
 #include "../util/web_checks.h"
 #include "device_identity.h"
@@ -84,6 +88,19 @@ const char* session_name(Session s) {
     case Session::Post:    return "POST";
     case Session::Closed:  return "CLOSED";
     default:               return nullptr;
+  }
+}
+
+const char* reset_name() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "power on";
+    case ESP_RST_SW:       return "restart";
+    case ESP_RST_PANIC:    return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "watchdog";
+    case ESP_RST_BROWNOUT: return "low voltage";
+    default:               return "other";
   }
 }
 
@@ -503,20 +520,23 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
     JsonDocument d;
     JsonArray arr = d["quotes"].to<JsonArray>();
     Session session = Session::Unknown;
-    for (const Quote& q : g_quotes->snapshot()) {
-      JsonObject o = arr.add<JsonObject>();
-      o["symbol"] = q.symbol;
-      if (!isnan(q.last))      o["price"]      = serialized(String(q.last, 2));
-      else                     o["price"]      = nullptr;
-      if (!isnan(q.changePct)) o["change_pct"] = serialized(String(q.changePct, 2));
-      else                     o["change_pct"] = nullptr;
-      o["fresh"] = q.fresh;
-      if (q.extended()) {
-        o["ext_price"] = serialized(String(q.extPrice, 2));
-        if (!isnan(q.extChangePct)) o["ext_change_pct"] = serialized(String(q.extChangePct, 2));
+    g_quotes->read([&](const std::vector<Quote>& quotes) {
+      auto number = [](float v, int decimals) { return serialized(String(v, decimals)); };
+      for (const Quote& q : quotes) {
+        JsonObject o = arr.add<JsonObject>();
+        o["symbol"] = q.symbol;
+        if (!isnan(q.last))      o["price"]      = number(q.last, util::price_decimals(q.last));
+        else                     o["price"]      = nullptr;
+        if (!isnan(q.changePct)) o["change_pct"] = number(q.changePct, 2);
+        else                     o["change_pct"] = nullptr;
+        o["fresh"] = q.fresh;
+        if (q.extended()) {
+          o["ext_price"] = number(q.extPrice, util::price_decimals(q.extPrice));
+          if (!isnan(q.extChangePct)) o["ext_change_pct"] = number(q.extChangePct, 2);
+        }
+        if (q.session != Session::Unknown) session = q.session;
       }
-      if (q.session != Session::Unknown) session = q.session;
-    }
+    });
     if (const char* name = session_name(session)) d["market_state"] = name;
     const time_t updated = g_quotes->lastUpdate();
     const time_t now = time(nullptr);
@@ -536,6 +556,29 @@ void begin(SettingsStore* settings, QuoteStore* quotes) {
       if (b.valid) o["percent"] = b.percent;
       else         o["percent"] = nullptr;
       o["low"] = b.valid && b.low;
+    }
+    send_json(req, 200, d);
+  });
+
+  // How the board is doing, to look at after a change or when it misbehaves.
+  // Bytes throughout; "stack_left" is what each task never touched.
+  g_server.on("/api/health", HTTP_GET, [](AsyncWebServerRequest* req) {
+    if (!logged_in(req)) {
+      send_error(req, 401, "A password is set. Log in on the ticker's web page.");
+      return;
+    }
+    JsonDocument d;
+    d["fw"]       = cfg::FW_VERSION;
+    d["uptime_s"] = millis() / 1000;
+    d["reset"]    = reset_name();
+    d["rssi"]     = WiFi.RSSI();
+    JsonObject heap = d["heap"].to<JsonObject>();
+    heap["free"]    = ESP.getFreeHeap();
+    heap["largest"] = ESP.getMaxAllocHeap();
+    heap["lowest"]  = ESP.getMinFreeHeap();
+    JsonObject stack = d["stack_left"].to<JsonObject>();
+    for (const char* task : {"ui", "net", "async_tcp"}) {
+      stack[task] = uxTaskGetStackHighWaterMark(xTaskGetHandle(task));
     }
     send_json(req, 200, d);
   });

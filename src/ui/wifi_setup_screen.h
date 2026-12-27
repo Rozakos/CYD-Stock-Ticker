@@ -2,15 +2,11 @@
 
 #include <Arduino.h>
 
+// How to connect the ticker to a network: shown while its own access point is up.
 namespace wifi_setup_screen {
 
-// Build the screen and show it. Pass the SoftAP SSID and password
-// (empty pass = open AP) — used to encode the WIFI: payload of the QR.
+// An empty password means an open access point.
 void show(const String& ap_ssid, const String& ap_pass);
-
-// Refresh dynamic fields (status line). Safe to call when the screen
-// isn't current — it just no-ops.
-void tick();
-bool active();
+void tick();   // every UI poll: the state of the connection
 
 }  // namespace wifi_setup_screen
