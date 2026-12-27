@@ -150,15 +150,10 @@ void save_symbols(const std::vector<String>& syms) {
 // Feeds a page into AsyncTCP's own chunk buffer, so rendering it needs no
 // large contiguous allocation at all.
 //
-// This replaces a single pre-sized 10 KB response buffer guarded by a 12 KB
-// max-alloc floor. That floor was unmeetable in practice: once the list rows
-// and logo cache are resident the largest free block idles ~13-17 KB and dips
-// to ~9 KB after a few stock taps, so the page 503'd ("busy — refresh in a
-// moment") and, worse, tried to buy room by dropping the persistent TLS
-// session. That drop is a gamble — the handshake needs ~33-35 KB contiguous
-// to come back, which mid-run is usually just out of reach, and when it loses
-// quotes and history die until the dead-fetch watchdog reboots the device.
-// Chunking removes the need for the buffer, the floor and the gamble at once.
+// Do not go back to building it in one piece: that needs ~30 KB in one block,
+// which is what a TLS reconnect needs too. Never drop the TLS session to make
+// room either: when the reconnect then fails, prices stay dead until the
+// watchdog restarts the board.
 //
 // The page writers are linear, not resumable, so each chunk re-runs one from
 // the top and discards the bytes already sent. That is O(n^2) in page size —

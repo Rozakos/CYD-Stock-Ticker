@@ -308,7 +308,7 @@
         <p>
           A 320x240 LVGL stock dashboard for the Cheap Yellow Display. The UI
           stays on core 1, networking stays on core 0, and the stock-api proxy
-          keeps HTTPS, yfinance, history, and logo resolution off the device.
+          looks up prices, charts and company icons and sends them ready to use.
         </p>
       </section>
 
@@ -318,16 +318,16 @@
           <span>UI and network work are pinned to separate ESP32 cores.</span>
         </div>
         <div class="metric">
-          <strong>32 KB</strong>
-          <span>Device LVGL heap budget. The simulator overrides this upward.</span>
+          <strong>0 widgets</strong>
+          <span>Every screen paints itself, so more stocks cost next to no memory.</span>
         </div>
         <div class="metric">
-          <strong>40&times;40</strong>
-          <span>Runtime logos decode once at boot (prewarm) into 6.4 KB ARGB bitmaps; LVGL scales at draw time.</span>
+          <strong>36&times;36</strong>
+          <span>Company icons come ready to draw from the server and are drawn straight from flash.</span>
         </div>
         <div class="metric">
           <strong>896 KB</strong>
-          <span>LittleFS on the huge_app partition; keep baked <code>data/</code> content tiny.</span>
+          <span>LittleFS on the huge_app partition, for the settings only.</span>
         </div>
       </aside>
     </header>
@@ -358,19 +358,19 @@
           <text x="82" y="236" fill="#9fb0bd" font-size="13">XPT2046 touch on separate SPI</text>
 
           <rect x="58" y="328" width="228" height="142" rx="10" fill="#17201b" stroke="#6bd17a"></rect>
-          <text x="82" y="360" fill="#6bd17a" font-size="16" font-weight="700">LittleFS</text>
-          <text x="82" y="388" fill="#edf3f7" font-size="14">/settings.json</text>
-          <text x="82" y="412" fill="#9fb0bd" font-size="13">/logos/&lt;SYMBOL&gt;.png</text>
-          <text x="82" y="436" fill="#9fb0bd" font-size="13">LVGL FS driver mounted as L:</text>
+          <text x="82" y="360" fill="#6bd17a" font-size="16" font-weight="700">Flash</text>
+          <text x="82" y="388" fill="#edf3f7" font-size="14">LittleFS: /settings.json</text>
+          <text x="82" y="412" fill="#9fb0bd" font-size="13">coredump partition: 16 icons,</text>
+          <text x="82" y="436" fill="#9fb0bd" font-size="13">one 4 KB sector each, mapped</text>
         </g>
 
         <g filter="url(#soft-shadow)">
           <rect x="358" y="112" width="274" height="178" rx="10" fill="#1a222b" stroke="#70a7ff"></rect>
           <text x="382" y="145" fill="#70a7ff" font-size="16" font-weight="700">uiTask - core 1</text>
-          <text x="382" y="174" fill="#edf3f7" font-size="14">LVGL tick, input, screen rebuilds</text>
+          <text x="382" y="174" fill="#edf3f7" font-size="14">LVGL tick, touch, painting</text>
           <text x="382" y="199" fill="#9fb0bd" font-size="13">list_screen, detail_screen</text>
           <text x="382" y="222" fill="#9fb0bd" font-size="13">settings info, captive QR</text>
-          <text x="382" y="245" fill="#9fb0bd" font-size="13">boot logo prewarm + decoded cache</text>
+          <text x="382" y="245" fill="#9fb0bd" font-size="13">repaints only what changed</text>
 
           <rect x="358" y="354" width="274" height="142" rx="10" fill="#221c2d" stroke="#b79cff"></rect>
           <text x="382" y="386" fill="#b79cff" font-size="16" font-weight="700">Shared Stores</text>
@@ -385,7 +385,7 @@
           <text x="730" y="174" fill="#edf3f7" font-size="14">WiFi, HTTPS, polling + watchdog</text>
           <text x="730" y="199" fill="#9fb0bd" font-size="13">GET /stocks?symbols=... (batched)</text>
           <text x="730" y="222" fill="#9fb0bd" font-size="13">GET /history/{symbol}?range=...</text>
-          <text x="730" y="245" fill="#9fb0bd" font-size="13">GET /logo/{symbol}?size=48</text>
+          <text x="730" y="245" fill="#9fb0bd" font-size="13">GET /logo/{symbol}, one at a time</text>
 
           <rect x="706" y="354" width="292" height="142" rx="10" fill="#2a1d20" stroke="#f07178"></rect>
           <text x="730" y="386" fill="#f07178" font-size="16" font-weight="700">Web Admin + Provisioning</text>
@@ -397,7 +397,7 @@
         <g filter="url(#soft-shadow)">
           <rect x="372" y="540" width="612" height="46" rx="10" fill="#151c22" stroke="#2e3c46"></rect>
           <text x="396" y="569" fill="#edf3f7" font-size="14" font-weight="700">stock-api</text>
-          <text x="480" y="569" fill="#9fb0bd" font-size="13">FastAPI + yfinance proxy, bearer auth, history ranges, normalized logo PNGs</text>
+          <text x="480" y="569" fill="#9fb0bd" font-size="13">FastAPI + yfinance proxy, bearer auth, history ranges, prepared company icons</text>
         </g>
 
         <path d="M286 199 C322 199, 322 199, 358 199" stroke="#6f8795" stroke-width="2" fill="none" marker-end="url(#arrow)"></path>
@@ -421,8 +421,8 @@
       <section class="card span-6">
         <h2>Task Boundaries</h2>
         <ul class="list">
-          <li><strong>UI task:</strong> owns LVGL calls, screen transitions, chart rendering, touch processing, and the runtime decoded-logo cache.</li>
-          <li><strong>Network task:</strong> owns STA/AP WiFi, HTTPS stock requests, runtime logo downloads, the captive portal, and the <code>/settings</code> web admin.</li>
+          <li><strong>UI task:</strong> owns LVGL calls, screen transitions, painting and touch.</li>
+          <li><strong>Network task:</strong> owns STA/AP WiFi, all requests to stock-api (prices, charts, icons), the captive portal, and the <code>/settings</code> web admin.</li>
           <li><strong>Stores:</strong> <code>QuoteStore</code> and <code>SettingsStore</code> provide mutex-protected handoff points so neither task reaches across the boundary directly.</li>
           <li><strong>LVGL invariant:</strong> <code>LV_OS_NONE</code> is deliberate. All LVGL access stays behind the project lock instead of LVGL's FreeRTOS OSAL.</li>
           <li><strong>BLE invariant:</strong> NimBLE and mbedTLS cannot coexist in RAM — BLE provisioning runs only on unprovisioned boots, ends with a reboot, and provisioned boots release the BT controller's DRAM at startup.</li>
@@ -437,7 +437,7 @@
           <tr><td>RGB565 byte order</td><td><code>LV_COLOR_16_SWAP=0</code>, then LovyanGFX <code>writePixels(..., true)</code> byte-swaps for SPI.</td></tr>
           <tr><td>Panel inversion</td><td>ST7789 <code>cfg.invert = false</code> for the dual-USB CYD board.</td></tr>
           <tr><td>Touch</td><td>XPT2046 pins live in the touch config; this LovyanGFX version has no <code>setBus()</code> for touch.</td></tr>
-          <tr><td>Memory levers</td><td>First reduce LVGL flush <code>LINES</code>, then <code>LV_MEM_SIZE</code>, before adding heavier UI assets.</td></tr>
+          <tr><td>Painting</td><td>One LVGL object per screen, painted with <code>ui/draw.h</code> in strips of 16 lines.</td></tr>
         </table>
       </section>
 
@@ -458,54 +458,52 @@
           </div>
           <div class="step">
             <b>4. Render</b>
-            <p>The UI task snapshots the stores, draws list/detail screens with the session-aware status bar (title, sun/crescent, night palette, portfolio day P/L), and mounts prewarmed logos or fallback badges.</p>
+            <p>The UI task snapshots the stores, compares them with what is on the screen and repaints only the boxes that changed.</p>
           </div>
         </div>
       </section>
 
       <section class="card span-7">
-        <h2>Logo Pipeline</h2>
+        <h2>Company Icons</h2>
         <ul class="list">
-          <li>Embedded logos come from <code>sim/logo_src/*.png</code> through <code>sim/build_logo_arrays.py</code> into <code>src/ui/logos_data.cpp</code>.</li>
-          <li>Missing logos are downloaded from <code>stock-api</code> (48&times;48 PNG) into LittleFS as <code>/logos/&lt;SYMBOL&gt;.png</code>.</li>
-          <li>Cached PNGs are decoded <strong>once at boot</strong> (<code>prewarmRuntimeCache</code>) — after the BT RAM release, before the first TLS connect, while the pristine contiguous heap block still exists — into 40&times;40 ARGB bitmaps that coexist with the TLS session.</li>
-          <li>Row rebuilds <em>prune</em> the decoded cache to the live symbol set (never a blanket clear), so prewarmed logos survive. Mid-run decodes are gated on contiguous heap and usually defer to a badge until the next reboot.</li>
+          <li>The server prepares every icon: 36&times;36, RGB565 plus one alpha byte per pixel. <code>/stocks</code> carries its version, or <code>null</code> while there is none.</li>
+          <li>The network task downloads one missing or outdated icon at a time, when nobody waits for a chart.</li>
+          <li><code>icon_store</code> writes it to its own flash sector, header last, and reads it back. A power cut leaves no half icon.</li>
+          <li>LVGL draws it straight from mapped flash. Nothing is decoded and nothing is kept in RAM; two letters stand in until it is there.</li>
         </ul>
       </section>
 
       <aside class="note span-5">
         <h2>Heap Rule</h2>
         <p>
-          <strong>The boot-time contiguous block is a one-shot resource.</strong>
-          After the first TLS connect and the row widgets carve it, the largest
-          free block plateaus around ~45 KB for the whole uptime. Anything that
-          needs a big contiguous allocation (logo decodes, the web-admin page
-          buffer) must either run before the first connect or be sized against
-          the measured steady state — watch the per-cycle
-          <code>[heap] pre-fetch free/largest</code> serial line. And keep
-          <code>data/</code> near-empty: source PNGs for embedded logos belong in
-          <code>sim/logo_src/</code>, not <code>data/logos/</code>.
+          <strong>TLS needs one big free block, everything else must leave it alone.</strong>
+          An open connection holds ~40 KB and a new one needs ~35 KB in one
+          piece. So screens are painted instead of built, icons stay in flash,
+          prices are read one stock at a time, and the web page goes out in
+          chunks. <code>/api/health</code> and the <code>[heap]</code> line in the
+          serial log show what is left.
         </p>
       </aside>
 
       <section class="card span-6">
         <h2>UI Surfaces</h2>
         <ul class="list">
-          <li><strong>List:</strong> rows show logo or badge, symbol, price (extended-hours print during pre/post market), percent change, and sparkline; night palette outside regular hours.</li>
+          <li><strong>List:</strong> rows show the icon, symbol, price (extended-hours print during pre/post market), percent change, and sparkline; night palette outside regular hours.</li>
           <li><strong>Status bar:</strong> session title (PREMARKET / MARKET OPEN / AFTER HOURS / MARKET CLOSED) with sun/crescent badge, plus portfolio total + day P/L, a stale-data warning, or the last-update clock.</li>
           <li><strong>Detail:</strong> live extended-aware price, range gain/loss (1D vs previous close), and an area-filled chart with range tabs that auto-refreshes each quote cycle.</li>
-          <li><strong>Settings screen:</strong> read-only device status with LAN URL for the web admin.</li>
-          <li><strong>Web admin:</strong> LAN form for token, refresh interval, symbol add/delete, and shares owned per symbol; served from a pre-sized buffer with a heap-floor 503 guard.</li>
+          <li><strong>Settings screen:</strong> read-only, with the address of the web admin as a QR code.</li>
+          <li><strong>Web admin:</strong> stocks, shares, token, refresh interval, password, battery and dimming; sent in chunks.</li>
         </ul>
       </section>
 
       <section class="card span-6">
-        <h2>Simulator</h2>
+        <h2>Simulator and Emulator</h2>
         <ul class="list">
           <li>Build with <code>sim/build_sim.ps1</code>; it drives the MSYS2/MinGW toolchain directly.</li>
           <li><code>--window</code> opens an SDL preview; <code>--headless --out=file.png</code> renders screenshots for review.</li>
           <li><code>--web-settings=file.html</code> emits the same browser settings UI used by firmware.</li>
-          <li>The simulator links the same UI sources and uses a larger LVGL heap to keep desktop testing ergonomic.</li>
+          <li><code>ui_check</code> and <code>fetch_check</code> use the screens and the downloads automatically.</li>
+          <li><code>sim/emulator/</code> runs the whole firmware image in QEMU, with the real server behind it.</li>
         </ul>
       </section>
     </div>
@@ -513,7 +511,7 @@
     <footer>
       Source map generated from the firmware handoff notes and current source layout.
       Keep this page aligned with AGENTS.md when task boundaries, API contracts,
-      display invariants, or logo handling change.
+      display invariants, or icon handling change.
     </footer>
   </main>
 </body>

@@ -12,3 +12,5 @@ monitor.log
 # Serial captures from capture_serial.ps1 — debugging scratch, not source.
 serial_*.log
 sim/web_mock/build/
+sim/emulator/build/
+__pycache__/
